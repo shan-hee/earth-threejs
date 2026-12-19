@@ -44,7 +44,13 @@ export function buildFeatureGeometry(feature, surfaceRadius = 1.006, raisedRadiu
     const holes = (polygon.slice(1) || []).map(ring => ring.map(([lon, lat]) => new THREE.Vector2(lon, lat)));
     const flat = [contour, ...holes].flat();
     if (flat.length < 3) continue;
-    const triangles = THREE.ShapeUtils.triangulateShape(contour, holes);
+    let triangles;
+    try {
+      triangles = THREE.ShapeUtils.triangulateShape(contour, holes);
+    } catch (error) {
+      console.warn('Could not triangulate country polygon', feature?.properties?.name, error);
+      continue;
+    }
     for (const point of flat) {
       const base = lonLatToUnitVector(point.x, point.y, surfaceRadius);
       const raised = lonLatToUnitVector(point.x, point.y, raisedRadius);
