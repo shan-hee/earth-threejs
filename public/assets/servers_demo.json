@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "servers": [
+    {
+      "id": "cn-beijing-01",
+      "name": "Beijing Data Center 01",
+      "country_group_id": "CHN",
+      "territory_name": "China",
+      "longitude": 116.4074,
+      "latitude": 39.9042,
+      "status": "online"
+    },
+    {
+      "id": "cn-shanghai-01",
+      "name": "Shanghai Data Center 01",
+      "country_group_id": "CHN",
+      "territory_name": "China",
+      "longitude": 121.4737,
+      "latitude": 31.2304,
+      "status": "online"
+    },
+    {
+      "id": "tw-taipei-01",
+      "name": "Taipei Data Center 01",
+      "country_group_id": "CHN",
+      "territory_name": "Taiwan",
+      "longitude": 121.5654,
+      "latitude": 25.0330,
+      "status": "online"
+    }
+  ]
+}

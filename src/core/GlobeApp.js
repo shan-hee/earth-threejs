@@ -1,0 +1,403 @@
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EventBus } from './EventBus.js';
+import { easeInOutCubic, easeOutCubic } from './easing.js';
+import { buildFeatureGeometry, featureCenter, lonLatToUnitVector, setRaisedProgress } from './geo.js';
+
+const ASSET_ROOT = '/assets';
+
+export class GlobeApp {
+  constructor(container, options = {}) {
+    this.container = container;
+    this.options = options;
+    this.events = new EventBus();
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0x02050b);
+    this.camera = new THREE.PerspectiveCamera(38, 1, 0.01, 300);
+    this.camera.position.set(0, -28, 4);
+    this.controls = null;
+    this.renderer = null;
+    this.mixer = null;
+    this.globe = null;
+    this.earthRoot = null;
+    this.sunLight = null;
+    this.planetRadius = 5.84;
+    this.countryEntries = new Map();
+    this.countryPickMeshes = [];
+    this.serverObjects = new Map();
+    this.serverMeshes = [];
+    this.selectedGroupId = null;
+    this.countryTween = null;
+    this.cameraTween = null;
+    this.clock = new THREE.Clock();
+    this.pointer = new THREE.Vector2();
+    this.raycaster = new THREE.Raycaster();
+    this.rotationEnabled = true;
+    this.time = new Date();
+    this._onPointerMove = event => this.#handlePointerMove(event);
+    this._onPointerDown = event => this.#handlePointerDown(event);
+    this._onResize = () => this.#resize();
+  }
+
+  async load() {
+    this.#setupRenderer();
+    this.#setupLights();
+    const [groups, geojson, servers, gltf] = await Promise.all([
+      fetch(`${ASSET_ROOT}/country_groups.json`).then(response => response.json()),
+      fetch(`${ASSET_ROOT}/countries.geojson`).then(response => response.json()),
+      fetch(`${ASSET_ROOT}/servers_demo.json`).then(response => response.json()),
+      this.#loadGlb()
+    ]);
+
+    this.groups = groups;
+    this.geojson = geojson;
+    this.servers = servers.servers || [];
+    this.#mountGlobe(gltf);
+    this.#buildCountryInteractionLayer();
+    this.#indexServers();
+    this.#bindEvents();
+    this.#resize();
+    this.#startLoop();
+    this.events.emit('ready', { app: this });
+    return this;
+  }
+
+  on(eventName, listener) { return this.events.on(eventName, listener); }
+
+  selectCountry(groupId, options = {}) {
+    const entry = this.countryEntries.get(groupId);
+    if (!entry) return false;
+    const duration = options.duration ?? 1500;
+    const from = this.selectedGroupId;
+    this.selectedGroupId = groupId;
+    this.countryTween = {
+      start: performance.now(),
+      duration,
+      from,
+      to: groupId
+    };
+    for (const [id, item] of this.countryEntries) {
+      for (const surface of item.surfaces) {
+        surface.visible = id === groupId || id === from;
+      }
+    }
+    this.focusOnLocalVector(entry.center, {
+      duration: options.cameraDuration ?? 1700,
+      distance: options.cameraDistance ?? 10,
+      source: 'country'
+    });
+    this.events.emit('country:selected', {
+      groupId,
+      group: entry.group,
+      features: entry.features,
+      source: options.source || 'api'
+    });
+    return true;
+  }
+
+  focusServer(serverId, options = {}) {
+    const server = this.servers.find(item => item.id === serverId);
+    if (!server) return false;
+    const localVector = lonLatToUnitVector(server.longitude, server.latitude);
+    this.focusOnLocalVector(localVector, {
+      duration: options.duration ?? 1200,
+      distance: options.distance ?? 3.8,
+      source: 'server'
+    });
+    this.events.emit('server:focused', { server, source: options.source || 'api' });
+    return true;
+  }
+
+  focusOnLocalVector(localVector, options = {}) {
+    const local = localVector.clone().normalize();
+    const startPosition = this.camera.position.clone();
+    const startTarget = this.controls.target.clone();
+    this.cameraTween = {
+      start: performance.now(),
+      duration: options.duration ?? 1500,
+      distance: options.distance ?? 10,
+      local,
+      startPosition,
+      startTarget,
+      source: options.source || 'api'
+    };
+  }
+
+  resetView(options = {}) {
+    this.selectedGroupId = null;
+    this.countryTween = null;
+    for (const entry of this.countryEntries.values()) {
+      for (const surface of entry.surfaces) {
+        setRaisedProgress(surface, 0);
+        surface.material.opacity = 0;
+        surface.visible = false;
+      }
+    }
+    this.cameraTween = {
+      start: performance.now(),
+      duration: options.duration ?? 1500,
+      distance: null,
+      local: null,
+      startPosition: this.camera.position.clone(),
+      startTarget: this.controls.target.clone(),
+      endPosition: new THREE.Vector3(0, -28, 4),
+      endTarget: new THREE.Vector3(0, 0, 0),
+      source: 'reset'
+    };
+    this.events.emit('view:reset');
+  }
+
+  setRotationEnabled(enabled) {
+    this.rotationEnabled = Boolean(enabled);
+    if (this.mixer) {
+      for (const action of this.mixer._actions) {
+        if (action.getClip().name.toLowerCase().includes('earth_rotate')) action.paused = !this.rotationEnabled;
+      }
+    }
+    this.events.emit('rotation:changed', { enabled: this.rotationEnabled });
+  }
+
+  setTime(date) {
+    this.time = date instanceof Date ? date : new Date(date);
+    this.#updateSun(this.time);
+    this.events.emit('time:changed', { date: this.time });
+  }
+
+  registerCountryAction(groupId, action) {
+    this.events.on(`country:selected:${groupId}`, action);
+  }
+
+  dispose() {
+    window.removeEventListener('resize', this._onResize);
+    this.container.removeEventListener('pointermove', this._onPointerMove);
+    this.container.removeEventListener('pointerdown', this._onPointerDown);
+    this.events.clear();
+    this.renderer?.dispose();
+  }
+
+  #setupRenderer() {
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.05;
+    this.container.appendChild(this.renderer.domElement);
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.075;
+    this.controls.minDistance = 6.5;
+    this.controls.maxDistance = 60;
+    this.controls.enablePan = false;
+  }
+
+  #setupLights() {
+    this.scene.add(new THREE.AmbientLight(0x52708f, 0.24));
+    this.sunLight = new THREE.DirectionalLight(0xffe1bc, 2.7);
+    this.sunLight.position.set(-20, -20, 18);
+    this.sunLight.target.position.set(0, 0, 0);
+    this.scene.add(this.sunLight, this.sunLight.target);
+  }
+
+  #loadGlb() {
+    const loader = new GLTFLoader();
+    const draco = new DRACOLoader();
+    draco.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.7/');
+    loader.setDRACOLoader(draco);
+    return new Promise((resolve, reject) => loader.load(`${ASSET_ROOT}/earth_rotation_interaction_demo.glb`, resolve, undefined, reject));
+  }
+
+  #mountGlobe(gltf) {
+    this.globe = gltf.scene;
+    this.scene.add(this.globe);
+    this.earthRoot = this.globe.getObjectByName('pSphere1') || this.globe.getObjectByName('EarthRotation') || this.globe;
+    this.globe.traverse(object => {
+      if (object.isLight) object.visible = false;
+      if (object.name.startsWith('RaisedCountry_')) object.visible = false;
+    });
+    this.mixer = new THREE.AnimationMixer(this.globe);
+    for (const clip of gltf.animations || []) {
+      const lower = clip.name.toLowerCase();
+      if (lower.includes('earth_rotate') || lower.includes('day night')) this.mixer.clipAction(clip).play();
+    }
+  }
+
+  #buildCountryInteractionLayer() {
+    const featureGroupMap = new Map();
+    for (const [groupId, group] of Object.entries(this.groups.groups || {})) {
+      for (const member of group.members || []) featureGroupMap.set(member, { groupId, group });
+    }
+    const pickMaterial = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide });
+    for (const feature of this.geojson.features || []) {
+      const properties = feature.properties || {};
+      const name = properties.name || 'Unknown';
+      const iso = properties['ISO3166-1-Alpha-3'] || '';
+      const groupInfo = featureGroupMap.get(name) || {
+        groupId: iso && iso !== '-99' ? iso : name,
+        group: { display_name: name }
+      };
+      if (!this.countryEntries.has(groupInfo.groupId)) {
+        this.countryEntries.set(groupInfo.groupId, {
+          group: { id: groupInfo.groupId, ...groupInfo.group },
+          features: [],
+          pickMeshes: [],
+          surfaces: [],
+          center: new THREE.Vector3()
+        });
+      }
+      const entry = this.countryEntries.get(groupInfo.groupId);
+      const geometry = buildFeatureGeometry(feature);
+      const pick = new THREE.Mesh(geometry, pickMaterial);
+      pick.name = `CountryPick_${iso}_${name}`;
+      pick.userData = { countryName: name, countryIsoA3: iso, countryGroupId: groupInfo.groupId, feature };
+      this.earthRoot.add(pick);
+      this.countryPickMeshes.push(pick);
+
+      const surfaceGeometry = buildFeatureGeometry(feature);
+      const surface = new THREE.Mesh(surfaceGeometry, new THREE.MeshBasicMaterial({
+        color: 0xff8b3d,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        side: THREE.DoubleSide
+      }));
+      surface.name = `CountrySurface_${groupInfo.groupId}_${name}`;
+      surface.visible = false;
+      surface.userData = pick.userData;
+      this.earthRoot.add(surface);
+      entry.features.push(feature);
+      entry.pickMeshes.push(pick);
+      entry.surfaces.push(surface);
+      entry.center.add(featureCenter(feature));
+    }
+    for (const entry of this.countryEntries.values()) entry.center.normalize();
+  }
+
+  #indexServers() {
+    this.globe.traverse(object => {
+      if (object.name.startsWith('Server_') && object.userData?.server_id) this.serverObjects.set(object.userData.server_id, object);
+      if (object.name.includes('_Icon_')) this.serverMeshes.push(object);
+    });
+  }
+
+  #bindEvents() {
+    window.addEventListener('resize', this._onResize);
+    this.container.addEventListener('pointermove', this._onPointerMove);
+    this.container.addEventListener('pointerdown', this._onPointerDown);
+  }
+
+  #handlePointerMove(event) {
+    const hit = this.#raycast(event);
+    this.container.style.cursor = hit ? 'pointer' : 'grab';
+    this.events.emit('pointer:hover', hit ? hit.object.userData : null);
+  }
+
+  #handlePointerDown(event) {
+    const hit = this.#raycast(event);
+    if (!hit) return;
+    const data = this.#findServerData(hit.object) || hit.object.userData || {};
+    if (data.server_id) {
+      this.focusServer(data.server_id, { source: 'pointer' });
+      return;
+    }
+    if (data.countryGroupId) {
+      this.selectCountry(data.countryGroupId, { source: 'pointer' });
+      this.events.emit(`country:selected:${data.countryGroupId}`, data);
+    }
+  }
+
+  #findServerData(object) {
+    let current = object;
+    while (current) {
+      if (current.userData?.server_id) return current.userData;
+      current = current.parent;
+    }
+    return null;
+  }
+
+  #raycast(event) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+    this.pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+    this.raycaster.setFromCamera(this.pointer, this.camera);
+    const hits = this.raycaster.intersectObjects([...this.serverMeshes, ...this.countryPickMeshes], false);
+    return hits[0] || null;
+  }
+
+  #updateCameraTween(now) {
+    if (!this.cameraTween) return;
+    const tween = this.cameraTween;
+    const progress = Math.min(1, (now - tween.start) / tween.duration);
+    const eased = easeInOutCubic(progress);
+    let endPosition = tween.endPosition;
+    let endTarget = tween.endTarget;
+    if (tween.local) {
+      const center = this.earthRoot.getWorldPosition(new THREE.Vector3());
+      const worldPoint = this.earthRoot.localToWorld(tween.local.clone());
+      const normal = worldPoint.clone().sub(center).normalize();
+      endTarget = center.clone().add(normal.clone().multiplyScalar(this.planetRadius));
+      endPosition = center.clone().add(normal.multiplyScalar(this.planetRadius + tween.distance));
+    }
+    this.camera.position.lerpVectors(tween.startPosition, endPosition, eased);
+    this.controls.target.lerpVectors(tween.startTarget, endTarget, eased);
+    if (progress >= 1) {
+      this.cameraTween = null;
+      this.events.emit('camera:focus-complete', { source: tween.source });
+    }
+  }
+
+  #updateCountryTween(now) {
+    if (!this.countryTween) return;
+    const tween = this.countryTween;
+    const progress = Math.min(1, (now - tween.start) / tween.duration);
+    const eased = easeOutCubic(progress);
+    for (const [id, entry] of this.countryEntries) {
+      let value = 0;
+      if (id === tween.to) value = eased;
+      else if (id === tween.from) value = 1 - eased;
+      for (const surface of entry.surfaces) {
+        if (id === tween.to || id === tween.from) {
+          surface.visible = value > 0.001;
+          surface.material.opacity = value * 0.24;
+          setRaisedProgress(surface, value);
+        }
+      }
+    }
+    if (progress >= 1) this.countryTween = null;
+  }
+
+  #updateSun(date) {
+    const day = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
+    const dayOfYear = Math.floor((date.getTime() - day) / 86400000) + 1;
+    const declination = THREE.MathUtils.degToRad(-23.44 * Math.cos(THREE.MathUtils.degToRad((360 / 365) * (dayOfYear + 10))));
+    const utcHours = date.getUTCHours() + date.getUTCMinutes() / 60 + date.getUTCSeconds() / 3600;
+    const subsolarLongitude = 180 - utcHours * 15;
+    const direction = lonLatToUnitVector(subsolarLongitude, THREE.MathUtils.radToDeg(declination), 30);
+    this.sunLight.position.copy(direction);
+    this.sunLight.target.position.set(0, 0, 0);
+    this.sunLight.target.updateMatrixWorld();
+  }
+
+  #resize() {
+    const width = this.container.clientWidth;
+    const height = this.container.clientHeight;
+    this.camera.aspect = width / height;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(width, height, false);
+  }
+
+  #startLoop() {
+    const tick = now => {
+      const delta = this.clock.getDelta();
+      if (this.mixer && this.rotationEnabled) this.mixer.update(delta);
+      this.#updateCameraTween(now);
+      this.#updateCountryTween(now);
+      this.#updateSun(new Date());
+      this.controls.update();
+      this.renderer.render(this.scene, this.camera);
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
+}

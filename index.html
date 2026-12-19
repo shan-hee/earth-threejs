@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Earth Infrastructure Globe</title>
+  </head>
+  <body>
+    <main id="app">
+      <div id="globe" aria-label="Interactive earth globe"></div>
+      <aside class="hud">
+        <div class="eyebrow">EARTH INFRASTRUCTURE</div>
+        <h1 id="selection-title">全球</h1>
+        <p id="selection-detail">点击国家或服务器开始探索</p>
+        <div class="hud-actions">
+          <button id="reset-view" type="button">全球视角</button>
+          <button id="toggle-rotation" type="button">暂停自转</button>
+        </div>
+      </aside>
+      <div id="loading" class="loading">正在加载地球数据…</div>
+    </main>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

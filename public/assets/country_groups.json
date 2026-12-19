@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "selection_unit": "country_group",
+  "display_policy": "solid_country_boundaries",
+  "groups": {
+    "CHN": {
+      "display_name": "China",
+      "members": ["China", "Taiwan"]
+    }
+  },
+  "default_group_rule": "feature_iso_a3_or_name",
+  "note": "This is a rendering and interaction grouping. It contains no political-status labels. A group may contain multiple geographic feature parts, including islands and separated territories."
+}
