@@ -22,6 +22,7 @@ export class GlobeApp {
     this.mixer = null;
     this.globe = null;
     this.earthRoot = null;
+    this.globeCenter = new THREE.Vector3();
     this.sunLight = null;
     this.planetRadius = 5.84;
     this.countryEntries = new Map();
@@ -81,7 +82,10 @@ export class GlobeApp {
     }
     const duration = options.duration ?? 1500;
     const from = this.selectedGroupId;
-    if (!from && !this.globalView) this.globalView = this.#captureGlobalView();
+    if (!from && !this.globalView) {
+      this.#settleControls();
+      this.globalView = this.#captureGlobalView();
+    }
     this.selectedGroupId = groupId;
     this.setRotationEnabled(false);
     this.countryTween = {
@@ -113,7 +117,10 @@ export class GlobeApp {
     const server = this.servers.find(item => item.id === serverId);
     if (!server) return false;
     const localVector = lonLatToUnitVector(server.longitude, server.latitude);
-    if (!this.selectedGroupId && !this.globalView) this.globalView = this.#captureGlobalView();
+    if (!this.selectedGroupId && !this.globalView) {
+      this.#settleControls();
+      this.globalView = this.#captureGlobalView();
+    }
     this.setRotationEnabled(false);
     this.focusOnLocalVector(localVector, {
       duration: options.duration ?? 1200,
@@ -128,7 +135,7 @@ export class GlobeApp {
     const local = localVector.clone().normalize();
     const center = this.#earthCenter();
     this.polarRebound = null;
-    this.controls.enabled = true;
+    this.#pauseControls();
     this.controls.target.copy(center);
     const startPosition = this.camera.position.clone();
     this.cameraTween = {
@@ -146,7 +153,7 @@ export class GlobeApp {
     this.selectedGroupId = null;
     this.countryTween = null;
     this.polarRebound = null;
-    this.controls.enabled = true;
+    this.#pauseControls();
     this.setRotationEnabled(true);
     for (const entry of this.countryEntries.values()) {
       for (const surface of entry.surfaces) {
@@ -249,6 +256,8 @@ export class GlobeApp {
     this.globe = gltf.scene;
     this.scene.add(this.globe);
     this.earthRoot = this.globe.getObjectByName('pSphere1') || this.globe.getObjectByName('EarthRotation') || this.globe;
+    this.globe.updateMatrixWorld(true);
+    this.earthRoot.getWorldPosition(this.globeCenter);
     this.globe.traverse(object => {
       if (object.isLight) object.visible = false;
       if (object.name.startsWith('RaisedCountry_')) object.visible = false;
@@ -389,7 +398,29 @@ export class GlobeApp {
   }
 
   #earthCenter() {
-    return this.earthRoot?.getWorldPosition(new THREE.Vector3()) || new THREE.Vector3();
+    return this.globeCenter.clone();
+  }
+
+  #settleControls() {
+    if (!this.controls) return;
+    const damping = this.controls.enableDamping;
+    this.controls.enableDamping = false;
+    this.controls.update();
+    this.controls.enableDamping = damping;
+  }
+
+  #pauseControls() {
+    if (!this.controls) return;
+    this.#settleControls();
+    this.controls.enabled = false;
+  }
+
+  #resumeControls() {
+    if (!this.controls) return;
+    this.controls.target.copy(this.#earthCenter());
+    this.controls.enabled = true;
+    this.controls.enableDamping = true;
+    this.controls.update();
   }
 
   #captureGlobalView() {
@@ -412,6 +443,10 @@ export class GlobeApp {
 
   #handleControlsEnd() {
     if (!this.controls || this.cameraTween || this.polarRebound) return;
+    // Consume the final OrbitControls damping delta before measuring the
+    // released camera position. This prevents a second, visible nudge during
+    // the spring-back animation.
+    this.#settleControls();
     const center = this.#earthCenter();
     const offset = this.camera.position.clone().sub(center);
     const spherical = new THREE.Spherical().setFromVector3(offset);
@@ -453,10 +488,12 @@ export class GlobeApp {
       endPosition = center.clone().add(normal.multiplyScalar(this.planetRadius + tween.distance));
     }
     this.camera.position.lerpVectors(tween.startPosition, endPosition, eased);
+    this.camera.lookAt(tween.center);
     this.controls.target.copy(tween.center);
     if (progress >= 1) {
       this.cameraTween = null;
       if (tween.source === 'reset') this.globalView = null;
+      this.#resumeControls();
       this.events.emit('camera:focus-complete', { source: tween.source });
     }
   }
@@ -467,13 +504,12 @@ export class GlobeApp {
     const progress = Math.min(1, (now - rebound.start) / rebound.duration);
     const eased = easeOutCubic(progress);
     this.camera.position.lerpVectors(rebound.startPosition, rebound.endPosition, eased);
+    this.camera.lookAt(rebound.center);
     this.controls.target.copy(rebound.center);
     if (progress >= 1) {
       this.camera.position.copy(rebound.endPosition);
       this.polarRebound = null;
-      this.controls.enableDamping = true;
-      this.controls.enabled = true;
-      this.controls.update();
+      this.#resumeControls();
     }
   }
 
@@ -525,7 +561,7 @@ export class GlobeApp {
       this.#updatePolarRebound(now);
       this.#updateCountryTween(now);
       this.#updateSun(new Date());
-      this.controls.update();
+      if (!this.cameraTween && !this.polarRebound) this.controls.update();
       this.renderer.render(this.scene, this.camera);
       requestAnimationFrame(tick);
     };
