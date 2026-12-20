@@ -32,6 +32,7 @@ export class GlobeApp {
     this.countryTween = null;
     this.cameraTween = null;
     this.polarRebound = null;
+    this.globalView = null;
     this.clock = new THREE.Clock();
     this.pointer = new THREE.Vector2();
     this.raycaster = new THREE.Raycaster();
@@ -80,6 +81,7 @@ export class GlobeApp {
     }
     const duration = options.duration ?? 1500;
     const from = this.selectedGroupId;
+    if (!from && !this.globalView) this.globalView = this.#captureGlobalView();
     this.selectedGroupId = groupId;
     this.setRotationEnabled(false);
     this.countryTween = {
@@ -111,6 +113,7 @@ export class GlobeApp {
     const server = this.servers.find(item => item.id === serverId);
     if (!server) return false;
     const localVector = lonLatToUnitVector(server.longitude, server.latitude);
+    if (!this.selectedGroupId && !this.globalView) this.globalView = this.#captureGlobalView();
     this.setRotationEnabled(false);
     this.focusOnLocalVector(localVector, {
       duration: options.duration ?? 1200,
@@ -152,14 +155,20 @@ export class GlobeApp {
         surface.visible = false;
       }
     }
+    const center = this.#earthCenter();
+    const currentOffset = this.camera.position.clone().sub(center);
+    const fallbackDirection = currentOffset.lengthSq() > 0.000001
+      ? currentOffset.normalize()
+      : new THREE.Vector3(0, -1, 0);
     this.cameraTween = {
       start: performance.now(),
       duration: options.duration ?? 1500,
       distance: null,
       local: null,
       startPosition: this.camera.position.clone(),
-      center: this.#earthCenter(),
-      endPosition: this.#earthCenter().add(new THREE.Vector3(0, -28, 4)),
+      center,
+      endPosition: this.globalView?.position.clone()
+        || center.clone().add(fallbackDirection.multiplyScalar(options.distance ?? 28)),
       source: 'reset'
     };
     this.events.emit('view:reset');
@@ -383,13 +392,36 @@ export class GlobeApp {
     return this.earthRoot?.getWorldPosition(new THREE.Vector3()) || new THREE.Vector3();
   }
 
+  #captureGlobalView() {
+    return {
+      position: this.camera.position.clone(),
+      target: this.controls.target.clone()
+    };
+  }
+
+  #constrainPolarDirection(direction) {
+    const spherical = new THREE.Spherical().setFromVector3(direction);
+    const safeTilt = 0.4;
+    spherical.phi = THREE.MathUtils.clamp(
+      spherical.phi,
+      Math.PI / 2 - safeTilt,
+      Math.PI / 2 + safeTilt
+    );
+    return new THREE.Vector3().setFromSpherical(spherical).normalize();
+  }
+
   #handleControlsEnd() {
     if (!this.controls || this.cameraTween || this.polarRebound) return;
     const center = this.#earthCenter();
     const offset = this.camera.position.clone().sub(center);
     const spherical = new THREE.Spherical().setFromVector3(offset);
-    const safePolar = THREE.MathUtils.degToRad(18);
-    const targetPolar = THREE.MathUtils.clamp(spherical.phi, safePolar, Math.PI - safePolar);
+    // Cobe keeps the vertical tilt in roughly +/-0.4 radians. In OrbitControls
+    // terms that leaves a much wider cap around both poles than the old 18°
+    // limit while still allowing a natural-looking latitude range.
+    const safeTilt = 0.4;
+    const minPolar = Math.PI / 2 - safeTilt;
+    const maxPolar = Math.PI / 2 + safeTilt;
+    const targetPolar = THREE.MathUtils.clamp(spherical.phi, minPolar, maxPolar);
     if (Math.abs(targetPolar - spherical.phi) < 0.0001) return;
 
     const targetOffset = new THREE.Vector3().setFromSpherical(new THREE.Spherical(
@@ -404,6 +436,7 @@ export class GlobeApp {
       endPosition: center.clone().add(targetOffset),
       center
     };
+    this.controls.enableDamping = false;
     this.controls.enabled = false;
   }
 
@@ -416,13 +449,14 @@ export class GlobeApp {
     if (tween.local) {
       const center = tween.center;
       const worldPoint = this.earthRoot.localToWorld(tween.local.clone());
-      const normal = worldPoint.clone().sub(center).normalize();
+      const normal = this.#constrainPolarDirection(worldPoint.clone().sub(center).normalize());
       endPosition = center.clone().add(normal.multiplyScalar(this.planetRadius + tween.distance));
     }
     this.camera.position.lerpVectors(tween.startPosition, endPosition, eased);
     this.controls.target.copy(tween.center);
     if (progress >= 1) {
       this.cameraTween = null;
+      if (tween.source === 'reset') this.globalView = null;
       this.events.emit('camera:focus-complete', { source: tween.source });
     }
   }
@@ -437,6 +471,7 @@ export class GlobeApp {
     if (progress >= 1) {
       this.camera.position.copy(rebound.endPosition);
       this.polarRebound = null;
+      this.controls.enableDamping = true;
       this.controls.enabled = true;
       this.controls.update();
     }
