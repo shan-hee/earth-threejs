@@ -135,33 +135,91 @@ export function buildFeatureGeometry(feature, surfaceRadius = 1.006, raisedRadiu
     });
   };
 
-  const addAdaptiveTriangle = (a, b, c, depth = 0) => {
-    const ab = sphericalEdgeLength(a, b);
-    const bc = sphericalEdgeLength(b, c);
-    const ca = sphericalEdgeLength(c, a);
-    const longest = Math.max(ab, bc, ca);
-
-    // The depth guard keeps pathological source data from generating an
-    // unbounded amount of geometry. Seven subdivisions are enough to
-    // turn a globe-spanning diagonal into small surface patches.
-    if (adaptive && longest > maxSphericalEdge && depth < 7) {
-      if (ab >= bc && ab >= ca) {
-        const midpoint = sphericalMidpoint(a, b);
-        addAdaptiveTriangle(a, midpoint, c, depth + 1);
-        addAdaptiveTriangle(midpoint, b, c, depth + 1);
-      } else if (bc >= ca) {
-        const midpoint = sphericalMidpoint(b, c);
-        addAdaptiveTriangle(a, b, midpoint, depth + 1);
-        addAdaptiveTriangle(a, midpoint, c, depth + 1);
-      } else {
-        const midpoint = sphericalMidpoint(c, a);
-        addAdaptiveTriangle(a, b, midpoint, depth + 1);
-        addAdaptiveTriangle(midpoint, b, c, depth + 1);
-      }
-      return;
+  const edgeKey = (a, b) => {
+    const first = pointKey(a);
+    const second = pointKey(b);
+    return first < second ? `${first}|${second}` : `${second}|${first}`;
+  };
+  const midpointCache = new Map();
+  const midpointForEdge = (a, b) => {
+    const key = edgeKey(a, b);
+    let midpoint = midpointCache.get(key);
+    if (!midpoint) {
+      midpoint = sphericalMidpoint(a, b);
+      midpointCache.set(key, midpoint);
     }
+    return midpoint;
+  };
 
+  const addTriangle = (a, b, c) => {
     indices.push(addVertex(a), addVertex(b), addVertex(c));
+  };
+
+  // Refining each triangle independently creates T-junctions. On a curved
+  // surface a coarse chord and two finer chords do not cover the same area,
+  // which is the source of the long cracks seen over Russia. Refine the
+  // planar triangulation in passes and split every triangle that owns a
+  // requested edge in the same pass. This keeps shared edges conforming while
+  // retaining adaptive refinement for the few long source triangles.
+  const addConformingTriangles = baseTriangles => {
+    let triangles = baseTriangles;
+    for (let iteration = 0; iteration < 10; iteration += 1) {
+      const requestedEdges = new Set();
+      for (const [a, b, c] of triangles) {
+        const lengths = [
+          sphericalEdgeLength(a, b),
+          sphericalEdgeLength(b, c),
+          sphericalEdgeLength(c, a)
+        ];
+        const longest = Math.max(...lengths);
+        if (longest > maxSphericalEdge) {
+          const edgeIndex = lengths.indexOf(longest);
+          requestedEdges.add(edgeKey(
+            [a, b, c][edgeIndex],
+            [b, c, a][edgeIndex]
+          ));
+        }
+      }
+      if (!requestedEdges.size) break;
+
+      const nextTriangles = [];
+      for (const [a, b, c] of triangles) {
+        const edges = [edgeKey(a, b), edgeKey(b, c), edgeKey(c, a)];
+        const marked = edges.reduce((count, key) => count + (requestedEdges.has(key) ? 1 : 0), 0);
+        if (!marked) {
+          nextTriangles.push([a, b, c]);
+          continue;
+        }
+
+        // A red split is used when more than one edge is requested. It avoids
+        // introducing a new hanging edge while neighboring triangles catch up.
+        if (marked > 1) {
+          const ab = midpointForEdge(a, b);
+          const bc = midpointForEdge(b, c);
+          const ca = midpointForEdge(c, a);
+          nextTriangles.push(
+            [a, ab, ca],
+            [ab, b, bc],
+            [ca, bc, c],
+            [ab, bc, ca]
+          );
+          continue;
+        }
+
+        if (requestedEdges.has(edges[0])) {
+          const ab = midpointForEdge(a, b);
+          nextTriangles.push([a, ab, c], [ab, b, c]);
+        } else if (requestedEdges.has(edges[1])) {
+          const bc = midpointForEdge(b, c);
+          nextTriangles.push([a, b, bc], [a, bc, c]);
+        } else {
+          const ca = midpointForEdge(c, a);
+          nextTriangles.push([a, b, ca], [ca, b, c]);
+        }
+      }
+      triangles = nextTriangles;
+    }
+    for (const [a, b, c] of triangles) addTriangle(a, b, c);
   };
 
   for (const polygon of featurePolygons(feature)) {
@@ -184,12 +242,15 @@ export function buildFeatureGeometry(feature, surfaceRadius = 1.006, raisedRadiu
       console.warn('Could not triangulate country polygon', feature?.properties?.name, error);
       continue;
     }
-    for (const triangle of triangles) {
-      addAdaptiveTriangle(
-        flat[triangle[0]],
-        flat[triangle[1]],
-        flat[triangle[2]]
-      );
+    const baseTriangles = triangles.map(triangle => [
+      flat[triangle[0]],
+      flat[triangle[1]],
+      flat[triangle[2]]
+    ]);
+    if (adaptive) {
+      addConformingTriangles(baseTriangles);
+    } else {
+      for (const [a, b, c] of baseTriangles) addTriangle(a, b, c);
     }
   }
 
