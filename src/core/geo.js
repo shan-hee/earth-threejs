@@ -200,6 +200,19 @@ export function buildFeatureGeometry(feature, surfaceRadius = 1.006, raisedRadiu
   };
 
   const addTriangle = (a, b, c) => {
+    // A polar GeoJSON ring can still contain two coordinates that collapse to
+    // the same point on the sphere after longitude unwrapping. Do not send a
+    // zero-area triangle to WebGL. It creates undefined rasterization at the
+    // Antarctic cap and is also rejected by Blender's glTF exporter.
+    const first = pointKey(a);
+    const second = pointKey(b);
+    const third = pointKey(c);
+    if (first === second || second === third || third === first) return;
+    const va = lonLatToUnitVector(a);
+    const vb = lonLatToUnitVector(b);
+    const vc = lonLatToUnitVector(c);
+    const area = vb.clone().sub(va).cross(vc.clone().sub(va)).lengthSq();
+    if (area < 1e-20) return;
     indices.push(addVertex(a), addVertex(b), addVertex(c));
   };
 
@@ -273,8 +286,25 @@ export function buildFeatureGeometry(feature, surfaceRadius = 1.006, raisedRadiu
   for (const polygon of featurePolygons(feature)) {
     const contour = cleanRing(polygon[0]);
     const holes = (polygon.slice(1) || []).map(cleanRing).filter(ring => ring.length >= 3);
-    const flat = [contour, ...holes].flat();
+    const isAntarcticCap = feature?.properties?.name === 'Antarctica'
+      && contour.some(point => Math.abs(point.y + 90) < 1e-7);
+    const coastline = contour.filter(point => Math.abs(point.y + 90) >= 1e-7);
+    const polygonRings = isAntarcticCap ? [coastline, ...holes] : [contour, ...holes];
+    const flat = polygonRings.flat();
     if (flat.length < 3) continue;
+    if (isAntarcticCap) {
+      const pole = new THREE.Vector2(0, -90);
+      const sourceTriangles = [];
+      for (let index = 0; index < coastline.length; index += 1) {
+        sourceTriangles.push([
+          pole,
+          coastline[index],
+          coastline[(index + 1) % coastline.length]
+        ]);
+      }
+      addConformingTriangles(sourceTriangles);
+      continue;
+    }
     const componentCenter = flat.reduce(
       (sum, point) => sum.add(lonLatToUnitVector(point.x, point.y)),
       new THREE.Vector3()

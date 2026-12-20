@@ -383,13 +383,15 @@ export class GlobeApp {
       }
       const entry = this.countryEntries.get(groupInfo.groupId);
       const key = `${iso}::${name}`;
-      // Use the Blender top mesh as the coordinate authority for both display
-      // and picking. A cloned transparent proxy avoids a mismatch between the
-      // exported glTF node basis and a newly generated GeoJSON mesh.
+      // Generate one conforming top mesh from GeoJSON and use a clone as the
+      // transparent hit proxy. The old exported top mesh could contain a
+      // triangulation seam, especially around the Antarctic pole, so it is
+      // kept out of the render while Blender remains authoritative for the
+      // bottom and wall objects.
       const exportedTop = overlayObjects.get(`${key}::top`);
-      const pickGeometry = exportedTop
-        ? exportedTop.geometry.clone()
-        : buildFeatureGeometry(feature, 1.006, 1.006, true);
+      if (exportedTop) exportedTop.visible = false;
+      const displayGeometry = buildFeatureGeometry(feature, 1.006, 1.05, true);
+      const pickGeometry = displayGeometry.clone();
       const pickPositions = pickGeometry.getAttribute('position');
       if (pickPositions) {
         pickGeometry.userData.basePositions = Float32Array.from(pickPositions.array);
@@ -409,12 +411,27 @@ export class GlobeApp {
       this.earthRoot.add(pick);
       this.countryPickMeshes.push(pick);
 
+      const displayTop = new THREE.Mesh(displayGeometry, new THREE.MeshBasicMaterial({
+        color: 0xff8b3d,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        depthTest: true,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+        side: THREE.DoubleSide
+      }));
+      displayTop.name = `CountrySurfaceRuntime_${iso}_${name}`;
+      displayTop.renderOrder = 20;
+      displayTop.userData = { ...userData, surfaceRole: 'top' };
+      this.earthRoot.add(displayTop);
+
       const surfaces = [
-        exportedTop,
+        displayTop,
         overlayObjects.get(`${key}::bottom`),
         overlayObjects.get(`${key}::walls`)
       ].filter(Boolean);
-      if (!exportedTop) surfaces.unshift(pick);
       if (!surfaces.length) console.warn('Missing prebuilt country overlay', name, iso);
       for (const surface of surfaces) {
         surface.userData = {

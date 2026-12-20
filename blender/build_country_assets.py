@@ -190,6 +190,10 @@ def make_mesh(object_name, vertices, faces, material, metadata):
         return None
     mesh = bpy.data.meshes.new(f'{object_name}Mesh')
     mesh.from_pydata(vertices, [], faces)
+    # Clean zero-length edges and other invalid index data before glTF export.
+    # This is especially important for the Antarctic cap, whose source ring
+    # contains many samples that converge on one spherical pole.
+    mesh.validate(verbose=False, clean_customdata=True)
     mesh.update()
     mesh.materials.append(material)
     object_data = bpy.data.objects.new(object_name, mesh)
@@ -237,6 +241,13 @@ def add_feature_mesh(feature, group_id, material):
             wall_indices[key] = add_vertex(wall_vertices, point, SURFACE_RADIUS if top else BOTTOM_RADIUS)
         return wall_indices[key]
 
+    def is_degenerate_triangle(points):
+        keys = [point_key(point) for point in points]
+        if len(set(keys)) < 3:
+            return True
+        a, b, c = (unit_vector(*point) for point in points)
+        return (b - a).cross(c - a).length_squared < 1e-20
+
     polygons = feature.get('geometry', {}).get('coordinates') or []
     if feature.get('geometry', {}).get('type') == 'Polygon':
         polygons = [polygons]
@@ -244,31 +255,47 @@ def add_feature_mesh(feature, group_id, material):
         contour = clean_ring(polygon[0]) if polygon else []
         holes = [clean_ring(ring) for ring in polygon[1:]] if len(polygon) > 1 else []
         holes = [ring for ring in holes if len(ring) >= 3]
-        all_points = [contour, *holes]
+        is_antarctic_cap = name == 'Antarctica' and any(abs(point[1] + 90.0) < 1e-7 for point in contour)
+        # The Natural Earth Antarctica ring contains a full run of duplicate
+        # longitude samples at latitude -90. A planar tessellator sees that
+        # run as a degenerate edge and can emit a huge diagonal triangle. The
+        # actual boundary is the coastline, with one spherical pole point as
+        # its interior. Build that cap as a conforming triangle fan instead.
+        coastline = [point for point in contour if abs(point[1] + 90.0) >= 1e-7]
+        polygon_rings = [coastline, *holes] if is_antarctic_cap else [contour, *holes]
+        all_points = polygon_rings
         flat = [point for ring in all_points for point in ring]
         if len(contour) < 3:
             continue
-        center = Vector()
-        for point in flat:
-            center += unit_vector(*point)
-        center.normalize()
-        projected = [project_ring(ring, center) for ring in all_points]
-        try:
-            tessellated = tessellate_polygon(projected)
-        except Exception as error:
-            print(f'Could not triangulate {name}: {error}', file=sys.stderr)
-            continue
-        # Refine the complete triangulation in one pass. Refining each source
-        # triangle independently creates T-junctions along shared edges. Those
-        # mismatched edges become the thin diagonal leaks visible during the
-        # country raise animation.
-        source_triangles = [tuple(flat[index] for index in triangle) for triangle in tessellated]
+        if is_antarctic_cap:
+            pole = (0.0, -90.0)
+            source_triangles = []
+            for index, point in enumerate(coastline):
+                next_point = coastline[(index + 1) % len(coastline)]
+                source_triangles.append((pole, point, next_point))
+        else:
+            center = Vector()
+            for point in flat:
+                center += unit_vector(*point)
+            center.normalize()
+            projected = [project_ring(ring, center) for ring in all_points]
+            try:
+                tessellated = tessellate_polygon(projected)
+            except Exception as error:
+                print(f'Could not triangulate {name}: {error}', file=sys.stderr)
+                continue
+            # Refine the complete triangulation in one pass. Refining each
+            # source triangle independently creates T-junctions along shared
+            # edges. Those mismatched edges become thin diagonal leaks.
+            source_triangles = [tuple(flat[index] for index in triangle) for triangle in tessellated]
         for refined in refine_conforming(source_triangles):
+            if is_degenerate_triangle(refined):
+                continue
             top_triangle = tuple(top_index(point) for point in refined)
             top_faces.append(top_triangle)
             bottom_triangle = tuple(bottom_index(point) for point in refined)
             bottom_faces.append((bottom_triangle[2], bottom_triangle[1], bottom_triangle[0]))
-        for ring in all_points:
+        for ring in ([coastline] if is_antarctic_cap else all_points):
             if len(ring) < 2:
                 continue
             for index, point in enumerate(ring):
