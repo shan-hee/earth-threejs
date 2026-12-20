@@ -259,8 +259,8 @@ def add_feature_mesh(feature, group_id, material):
         # The Natural Earth Antarctica ring contains a full run of duplicate
         # longitude samples at latitude -90. A planar tessellator sees that
         # run as a degenerate edge and can emit a huge diagonal triangle. The
-        # actual boundary is the coastline, with one spherical pole point as
-        # its interior. Build that cap as a conforming triangle fan instead.
+        # actual boundary is the coastline, with one shared south-pole vertex
+        # as the center of a geographic triangle fan.
         coastline = [point for point in contour if abs(point[1] + 90.0) >= 1e-7]
         polygon_rings = [coastline, *holes] if is_antarctic_cap else [contour, *holes]
         all_points = polygon_rings
@@ -268,11 +268,16 @@ def add_feature_mesh(feature, group_id, material):
         if len(contour) < 3:
             continue
         if is_antarctic_cap:
+            # The main Natural Earth Antarctica polygon is a coastline
+            # followed by duplicate south-pole samples. The reliable cap is a
+            # direct geographic fan from every shoreline segment to one shared
+            # pole. A planar tessellator sees the +/-180° seam as a long edge
+            # and can create a false diagonal across the whole continent.
             pole = (0.0, -90.0)
-            source_triangles = []
-            for index, point in enumerate(coastline):
-                next_point = coastline[(index + 1) % len(coastline)]
-                source_triangles.append((pole, point, next_point))
+            source_triangles = [
+                (pole, coastline[index], coastline[(index + 1) % len(coastline)])
+                for index in range(len(coastline))
+            ]
         else:
             center = Vector()
             for point in flat:
@@ -288,7 +293,8 @@ def add_feature_mesh(feature, group_id, material):
             # source triangle independently creates T-junctions along shared
             # edges. Those mismatched edges become thin diagonal leaks.
             source_triangles = [tuple(flat[index] for index in triangle) for triangle in tessellated]
-        for refined in refine_conforming(source_triangles):
+        refined_triangles = source_triangles if is_antarctic_cap else refine_conforming(source_triangles)
+        for refined in refined_triangles:
             if is_degenerate_triangle(refined):
                 continue
             top_triangle = tuple(top_index(point) for point in refined)

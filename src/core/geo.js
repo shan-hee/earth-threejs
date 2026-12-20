@@ -293,16 +293,21 @@ export function buildFeatureGeometry(feature, surfaceRadius = 1.006, raisedRadiu
     const flat = polygonRings.flat();
     if (flat.length < 3) continue;
     if (isAntarcticCap) {
+      // The Natural Earth Antarctica polygon is a coastline followed by a
+      // run of duplicate south-pole coordinates. Once those pole samples are
+      // removed, the only stable triangulation is the geographic one. Every
+      // shoreline segment gets one triangle to the same pole vertex. Using a
+      // tangent-plane earcut here makes the first and last points at +/-180°
+      // look different to the tessellator and creates a false diagonal across
+      // the cap. Keep this cap unrefined so every triangle shares the exact
+      // same pole and there can be no T-junction or crack inside it.
       const pole = new THREE.Vector2(0, -90);
       const sourceTriangles = [];
       for (let index = 0; index < coastline.length; index += 1) {
-        sourceTriangles.push([
-          pole,
-          coastline[index],
-          coastline[(index + 1) % coastline.length]
-        ]);
+        const next = coastline[(index + 1) % coastline.length];
+        sourceTriangles.push([pole, coastline[index], next]);
       }
-      addConformingTriangles(sourceTriangles);
+      for (const triangle of sourceTriangles) addTriangle(...triangle);
       continue;
     }
     const componentCenter = flat.reduce(

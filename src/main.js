@@ -13,6 +13,12 @@ const app = new GlobeApp(container);
 app.on('ready', () => {
   loading.classList.add('hidden');
   detail.textContent = '点击国家或服务器开始探索';
+  const requestedSelection = new URLSearchParams(window.location.search).get('select');
+  if (requestedSelection) {
+    // Keep the query hook useful for deterministic visual checks and deep links.
+    // The normal pointer interaction remains unchanged.
+    app.selectCountry(requestedSelection, { source: 'url', cameraDuration: 0, duration: 0 });
+  }
 });
 
 app.on('country:selected', ({ groupId, group }) => {
