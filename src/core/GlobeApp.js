@@ -7,10 +7,8 @@ import { easeInOutCubic, easeOutCubic } from './easing.js';
 import {
   buildFeatureGeometry,
   featureCenter,
-  featureContainsLonLat,
   lonLatToUnitVector,
-  setRaisedProgress,
-  unitVectorToLonLat
+  setRaisedProgress
 } from './geo.js';
 
 const ASSET_ROOT = '/assets';
@@ -322,6 +320,9 @@ export class GlobeApp {
         opacity: 0,
         depthWrite: false,
         depthTest: true,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
         side: THREE.DoubleSide
       });
       object.renderOrder = 20;
@@ -344,10 +345,14 @@ export class GlobeApp {
     // being raised, so a click cannot be lost in a tiny triangulation gap or
     // because the selected country has moved above the globe.
     const pickMaterial = new THREE.MeshBasicMaterial({
+      color: 0xff8b3d,
       transparent: true,
       opacity: 0,
       depthWrite: false,
-      depthTest: false,
+      depthTest: true,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
       side: THREE.DoubleSide
     });
     const overlayObjects = new Map();
@@ -378,10 +383,18 @@ export class GlobeApp {
       }
       const entry = this.countryEntries.get(groupInfo.groupId);
       const key = `${iso}::${name}`;
-      // Always create a separate proxy from the source GeoJSON. Reusing the
-      // visual top mesh made small countries and islands unreliable targets
-      // after the overlay was split into three independently animated meshes.
-      const pickGeometry = buildFeatureGeometry(feature, 1.009, 1.009, true);
+      // Use the Blender top mesh as the coordinate authority for both display
+      // and picking. A cloned transparent proxy avoids a mismatch between the
+      // exported glTF node basis and a newly generated GeoJSON mesh.
+      const exportedTop = overlayObjects.get(`${key}::top`);
+      const pickGeometry = exportedTop
+        ? exportedTop.geometry.clone()
+        : buildFeatureGeometry(feature, 1.006, 1.006, true);
+      const pickPositions = pickGeometry.getAttribute('position');
+      if (pickPositions) {
+        pickGeometry.userData.basePositions = Float32Array.from(pickPositions.array);
+        pickGeometry.userData.raisedPositions = Float32Array.from(pickPositions.array);
+      }
       const pick = new THREE.Mesh(pickGeometry, pickMaterial);
       const userData = {
         countryName: name,
@@ -396,9 +409,12 @@ export class GlobeApp {
       this.earthRoot.add(pick);
       this.countryPickMeshes.push(pick);
 
-      const surfaces = ['top', 'bottom', 'walls']
-        .map(role => overlayObjects.get(`${key}::${role}`))
-        .filter(Boolean);
+      const surfaces = [
+        exportedTop,
+        overlayObjects.get(`${key}::bottom`),
+        overlayObjects.get(`${key}::walls`)
+      ].filter(Boolean);
+      if (!exportedTop) surfaces.unshift(pick);
       if (!surfaces.length) console.warn('Missing prebuilt country overlay', name, iso);
       for (const surface of surfaces) {
         surface.userData = {
@@ -539,25 +555,19 @@ export class GlobeApp {
     this.pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
     this.pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
     this.raycaster.setFromCamera(this.pointer, this.camera);
+    const frontPoint = this.raycaster.ray.intersectSphere(
+      new THREE.Sphere(this.#earthCenter(), this.planetRadius * 1.01),
+      new THREE.Vector3()
+    );
+    const frontDistance = frontPoint
+      ? this.raycaster.ray.origin.distanceTo(frontPoint)
+      : Number.POSITIVE_INFINITY;
     const hits = this.raycaster.intersectObjects([...this.serverMeshes, ...this.countryPickMeshes], false);
-    if (hits[0]) return hits[0];
-    return this.#countryHitFromGlobeRay();
-  }
-
-  #countryHitFromGlobeRay() {
-    const center = this.#earthCenter();
-    const sphere = new THREE.Sphere(center, this.planetRadius * 1.01);
-    const worldPoint = this.raycaster.ray.intersectSphere(sphere, new THREE.Vector3());
-    if (!worldPoint) return null;
-    const localPoint = this.earthRoot.worldToLocal(worldPoint.clone()).normalize();
-    const [longitude, latitude] = unitVectorToLonLat(localPoint);
-    for (const entry of this.countryEntries.values()) {
-      const feature = entry.features.find(item => featureContainsLonLat(item, longitude, latitude));
-      if (!feature) continue;
-      const pick = entry.pickMeshes.find(item => item.userData.feature === feature) || entry.pickMeshes[0];
-      if (!pick) continue;
-      return { object: pick, point: worldPoint, distance: this.raycaster.ray.origin.distanceTo(worldPoint) };
-    }
+    // A ray can intersect a country on the far hemisphere after it has passed
+    // through an ocean on the near side. Only accept hits at or before the
+    // first globe surface intersection.
+    const frontHit = hits.find(hit => hit.distance <= frontDistance + 0.2);
+    if (frontHit) return frontHit;
     return null;
   }
 

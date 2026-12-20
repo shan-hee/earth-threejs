@@ -258,13 +258,16 @@ def add_feature_mesh(feature, group_id, material):
         except Exception as error:
             print(f'Could not triangulate {name}: {error}', file=sys.stderr)
             continue
-        for triangle in tessellated:
-            source = tuple(flat[index] for index in triangle)
-            for refined in refine_conforming([source]):
-                triangle = tuple(top_index(point) for point in refined)
-                top_faces.append(triangle)
-                bottom_triangle = tuple(bottom_index(point) for point in refined)
-                bottom_faces.append((bottom_triangle[2], bottom_triangle[1], bottom_triangle[0]))
+        # Refine the complete triangulation in one pass. Refining each source
+        # triangle independently creates T-junctions along shared edges. Those
+        # mismatched edges become the thin diagonal leaks visible during the
+        # country raise animation.
+        source_triangles = [tuple(flat[index] for index in triangle) for triangle in tessellated]
+        for refined in refine_conforming(source_triangles):
+            top_triangle = tuple(top_index(point) for point in refined)
+            top_faces.append(top_triangle)
+            bottom_triangle = tuple(bottom_index(point) for point in refined)
+            bottom_faces.append((bottom_triangle[2], bottom_triangle[1], bottom_triangle[0]))
         for ring in all_points:
             if len(ring) < 2:
                 continue
