@@ -17,9 +17,9 @@ export class GlobeApp {
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x02050b);
     this.camera = new THREE.PerspectiveCamera(38, 1, 0.01, 300);
-    // Start from the northern hemisphere at approximately 30°N instead of
-    // looking up from the southern polar cap. The distance remains 28 units.
-    this.camera.position.set(0, 14, 24.25);
+    // Start farther out over the northern hemisphere at approximately 15°N.
+    // The 32-unit distance gives the global view a little more breathing room.
+    this.camera.position.set(0, 8.28, 30.91);
     this.controls = null;
     this.renderer = null;
     this.mixer = null;
@@ -228,7 +228,7 @@ export class GlobeApp {
     this.controls.rotateSpeed = 0.45;
     this.controls.zoomSpeed = 0.55;
     this.controls.minDistance = 8.2;
-    this.controls.maxDistance = 30;
+    this.controls.maxDistance = 36;
     // Leave a small elastic zone near both poles. The end handler below
     // springs the camera back to the safe latitude after the drag ends.
     this.controls.minPolarAngle = THREE.MathUtils.degToRad(2);
