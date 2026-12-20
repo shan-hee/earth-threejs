@@ -185,16 +185,35 @@ def safe_name(value):
     return re.sub(r'[^\w.-]+', '_', value, flags=re.UNICODE).strip('_') or 'Unknown'
 
 
+def make_mesh(object_name, vertices, faces, material, metadata):
+    if not vertices or not faces:
+        return None
+    mesh = bpy.data.meshes.new(f'{object_name}Mesh')
+    mesh.from_pydata(vertices, [], faces)
+    mesh.update()
+    mesh.materials.append(material)
+    object_data = bpy.data.objects.new(object_name, mesh)
+    bpy.context.collection.objects.link(object_data)
+    for key, value in metadata.items():
+        object_data[key] = value
+    return object_data
+
+
 def add_feature_mesh(feature, group_id, material):
     properties = feature.get('properties') or {}
     name = properties.get('name') or 'Unknown'
     iso = properties.get('ISO3166-1-Alpha-3') or ''
-    vertices = []
-    faces = []
+    top_vertices = []
+    bottom_vertices = []
+    top_faces = []
+    bottom_faces = []
+    wall_vertices = []
+    wall_faces = []
     top_indices = {}
     bottom_indices = {}
+    wall_indices = {}
 
-    def add_vertex(point, radius):
+    def add_vertex(vertices, point, radius):
         vector = unit_vector(*point) * radius
         index = len(vertices)
         vertices.append(tuple(vector))
@@ -203,14 +222,20 @@ def add_feature_mesh(feature, group_id, material):
     def top_index(point):
         key = point_key(point)
         if key not in top_indices:
-            top_indices[key] = add_vertex(point, SURFACE_RADIUS)
+            top_indices[key] = add_vertex(top_vertices, point, SURFACE_RADIUS)
         return top_indices[key]
 
     def bottom_index(point):
         key = point_key(point)
         if key not in bottom_indices:
-            bottom_indices[key] = add_vertex(point, BOTTOM_RADIUS)
+            bottom_indices[key] = add_vertex(bottom_vertices, point, BOTTOM_RADIUS)
         return bottom_indices[key]
+
+    def wall_index(point, top):
+        key = f'{point_key(point)}::{"top" if top else "bottom"}'
+        if key not in wall_indices:
+            wall_indices[key] = add_vertex(wall_vertices, point, SURFACE_RADIUS if top else BOTTOM_RADIUS)
+        return wall_indices[key]
 
     polygons = feature.get('geometry', {}).get('coordinates') or []
     if feature.get('geometry', {}).get('type') == 'Polygon':
@@ -236,34 +261,36 @@ def add_feature_mesh(feature, group_id, material):
         for triangle in tessellated:
             source = tuple(flat[index] for index in triangle)
             for refined in refine_conforming([source]):
-                faces.append(tuple(top_index(point) for point in refined))
+                triangle = tuple(top_index(point) for point in refined)
+                top_faces.append(triangle)
+                bottom_triangle = tuple(bottom_index(point) for point in refined)
+                bottom_faces.append((bottom_triangle[2], bottom_triangle[1], bottom_triangle[0]))
         for ring in all_points:
             if len(ring) < 2:
                 continue
             for index, point in enumerate(ring):
                 next_point = ring[(index + 1) % len(ring)]
-                b0 = bottom_index(point)
-                b1 = bottom_index(next_point)
-                t0 = top_index(point)
-                t1 = top_index(next_point)
-                faces.append((b0, b1, t1))
-                faces.append((b0, t1, t0))
+                b0 = wall_index(point, False)
+                b1 = wall_index(next_point, False)
+                t0 = wall_index(point, True)
+                t1 = wall_index(next_point, True)
+                wall_faces.append((b0, b1, t1))
+                wall_faces.append((b0, t1, t0))
 
-    if not vertices or not faces:
-        return None
-    mesh = bpy.data.meshes.new(f'CountrySurfaceMesh_{iso or safe_name(name)}')
-    mesh.from_pydata(vertices, [], faces)
-    mesh.update()
-    mesh.materials.append(material)
-    object_name = f'CountrySurface_{iso or safe_name(name)}_{safe_name(name)}'
-    object_data = bpy.data.objects.new(object_name, mesh)
-    bpy.context.collection.objects.link(object_data)
-    object_data['country_name'] = name
-    object_data['country_iso_a3'] = iso
-    object_data['country_group_id'] = group_id
-    object_data['raise_height'] = 0.044
-    object_data['source'] = 'countries.geojson prebuilt country surface'
-    return object_data
+    if not top_vertices or not top_faces:
+        return []
+    base_name = f'CountrySurface_{iso or safe_name(name)}_{safe_name(name)}'
+    metadata = {
+        'country_name': name,
+        'country_iso_a3': iso,
+        'country_group_id': group_id,
+        'raise_height': 0.044,
+        'source': 'countries.geojson prebuilt country surface'
+    }
+    top = make_mesh(f'{base_name}_Top', top_vertices, top_faces, material, {**metadata, 'surface_role': 'top'})
+    bottom = make_mesh(f'{base_name}_Bottom', bottom_vertices, bottom_faces, material, {**metadata, 'surface_role': 'bottom'})
+    wall = make_mesh(f'{base_name}_Walls', wall_vertices, wall_faces, material, {**metadata, 'surface_role': 'walls'})
+    return [object_data for object_data in (top, bottom, wall) if object_data]
 
 
 def build_overlays():
@@ -285,8 +312,8 @@ def build_overlays():
         name = properties.get('name') or 'Unknown'
         iso = properties.get('ISO3166-1-Alpha-3') or ''
         group_id = feature_groups.get(name) or (iso if iso and iso != '-99' else name)
-        object_data = add_feature_mesh(feature, group_id, material)
-        if object_data:
+        objects = add_feature_mesh(feature, group_id, material)
+        for object_data in objects:
             for old_collection in list(object_data.users_collection):
                 old_collection.objects.unlink(object_data)
             collection.objects.link(object_data)

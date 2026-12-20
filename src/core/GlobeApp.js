@@ -4,7 +4,14 @@ import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { EventBus } from './EventBus.js';
 import { easeInOutCubic, easeOutCubic } from './easing.js';
-import { buildFeatureGeometry, featureCenter, lonLatToUnitVector, setRaisedProgress } from './geo.js';
+import {
+  buildFeatureGeometry,
+  featureCenter,
+  featureContainsLonLat,
+  lonLatToUnitVector,
+  setRaisedProgress,
+  unitVectorToLonLat
+} from './geo.js';
 
 const ASSET_ROOT = '/assets';
 const POLAR_SAFE_TILT = THREE.MathUtils.degToRad(45);
@@ -101,7 +108,7 @@ export class GlobeApp {
     };
     for (const [id, item] of this.countryEntries) {
       for (const surface of item.surfaces) {
-        surface.visible = id === groupId || id === from;
+        surface.visible = id === groupId || id === from || surface.userData.surfaceRole === 'top';
       }
     }
     this.focusOnLocalVector(entry.center, {
@@ -164,7 +171,7 @@ export class GlobeApp {
       for (const surface of entry.surfaces) {
         setRaisedProgress(surface, 0);
         surface.material.opacity = 0;
-        surface.visible = false;
+        surface.visible = surface.userData.surfaceRole === 'top';
       }
     }
     const center = this.#earthCenter();
@@ -294,29 +301,36 @@ export class GlobeApp {
       if (!position) return;
       const base = Float32Array.from(position.array);
       const raised = Float32Array.from(position.array);
-      // Blender exports the top shell at radius 1.006 and the side-wall base
-      // at radius 1.0. Only the top-shell vertices move during the raise.
+      // Keep the extrusion thickness invariant. Every surface moves by the
+      // same radial distance, so the bottom, top, and both ends of each wall
+      // remain aligned throughout the animation.
+      const raiseHeight = Number(object.userData?.raise_height) || 0.044;
       for (let index = 0; index < position.count; index += 1) {
         const offset = index * 3;
-        const radius = Math.hypot(base[offset], base[offset + 1], base[offset + 2]);
-        if (radius > 1.003) {
-          raised[offset] *= 1.044;
-          raised[offset + 1] *= 1.044;
-          raised[offset + 2] *= 1.044;
-        }
+        const radius = Math.hypot(base[offset], base[offset + 1], base[offset + 2]) || 1;
+        const scale = (radius + raiseHeight) / radius;
+        raised[offset] *= scale;
+        raised[offset + 1] *= scale;
+        raised[offset + 2] *= scale;
       }
       geometry.userData.basePositions = base;
       geometry.userData.raisedPositions = raised;
+      const surfaceRole = object.userData?.surface_role || 'top';
       object.material = new THREE.MeshBasicMaterial({
         color: 0xff8b3d,
         transparent: true,
-        opacity: 1,
+        opacity: 0,
         depthWrite: false,
         depthTest: true,
         side: THREE.DoubleSide
       });
       object.renderOrder = 20;
-      object.visible = false;
+      // Keep the top shell in the scene at zero opacity so the selected area
+      // can be shown immediately during its raise. The actual hit target is a
+      // separate GeoJSON proxy created below. Bottom and wall objects remain
+      // hidden until their country starts raising.
+      object.visible = surfaceRole === 'top';
+      object.userData.surfaceRole = surfaceRole;
     });
   }
 
@@ -325,20 +339,25 @@ export class GlobeApp {
     for (const [groupId, group] of Object.entries(this.groups.groups || {})) {
       for (const member of group.members || []) featureGroupMap.set(member, { groupId, group });
     }
-    const pickMaterial = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide });
-    const boundaryObjects = new Map();
-    this.globe.traverse(object => {
-      if (!object.name.startsWith('CountryBoundary_')) return;
-      const parts = object.name.slice('CountryBoundary_'.length).split('_');
-      const iso = parts.shift() || '';
-      const name = parts.join('_');
-      boundaryObjects.set(`${iso}::${name}`, object);
+    // Picking is deliberately independent of the visible Blender surfaces.
+    // The proxy stays at the globe surface while the rendered country is
+    // being raised, so a click cannot be lost in a tiny triangulation gap or
+    // because the selected country has moved above the globe.
+    const pickMaterial = new THREE.MeshBasicMaterial({
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      depthTest: false,
+      side: THREE.DoubleSide
     });
     const overlayObjects = new Map();
     this.countryOverlayRoot?.traverse(object => {
       if (!object.isMesh || !object.name.startsWith('CountrySurface_')) return;
       const data = object.userData || {};
-      overlayObjects.set(`${data.country_iso_a3 || ''}::${data.country_name || ''}`, object);
+      overlayObjects.set(
+        `${data.country_iso_a3 || ''}::${data.country_name || ''}::${data.surfaceRole || data.surface_role || 'top'}`,
+        object
+      );
     });
     for (const feature of this.geojson.features || []) {
       const properties = feature.properties || {};
@@ -358,22 +377,39 @@ export class GlobeApp {
         });
       }
       const entry = this.countryEntries.get(groupInfo.groupId);
-      const userData = { countryName: name, countryIsoA3: iso, countryGroupId: groupInfo.groupId, feature };
       const key = `${iso}::${name}`;
-      const pick = boundaryObjects.get(key) || new THREE.Mesh(buildFeatureGeometry(feature), pickMaterial);
-      pick.name = pick.name || `CountryPick_${iso}_${name}`;
+      // Always create a separate proxy from the source GeoJSON. Reusing the
+      // visual top mesh made small countries and islands unreliable targets
+      // after the overlay was split into three independently animated meshes.
+      const pickGeometry = buildFeatureGeometry(feature, 1.009, 1.009, true);
+      const pick = new THREE.Mesh(pickGeometry, pickMaterial);
+      const userData = {
+        countryName: name,
+        countryIsoA3: iso,
+        countryGroupId: groupInfo.groupId,
+        feature
+      };
+      pick.name = `CountryPick_${iso}_${name}`;
       pick.userData = userData;
-      if (!pick.parent) this.earthRoot.add(pick);
+      pick.renderOrder = 40;
+      pick.frustumCulled = false;
+      this.earthRoot.add(pick);
       this.countryPickMeshes.push(pick);
 
-      const surface = overlayObjects.get(key);
-      if (!surface) console.warn('Missing prebuilt country overlay', name, iso);
-      if (!surface) continue;
-      surface.visible = false;
-      surface.userData = userData;
+      const surfaces = ['top', 'bottom', 'walls']
+        .map(role => overlayObjects.get(`${key}::${role}`))
+        .filter(Boolean);
+      if (!surfaces.length) console.warn('Missing prebuilt country overlay', name, iso);
+      for (const surface of surfaces) {
+        surface.userData = {
+          ...surface.userData,
+          ...userData,
+          surfaceRole: surface.userData.surfaceRole || surface.userData.surface_role || 'top'
+        };
+      }
       entry.features.push(feature);
       entry.pickMeshes.push(pick);
-      entry.surfaces.push(surface);
+      entry.surfaces.push(...surfaces);
       entry.center.add(featureCenter(feature));
     }
     for (const entry of this.countryEntries.values()) entry.center.normalize();
@@ -504,7 +540,25 @@ export class GlobeApp {
     this.pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
     this.raycaster.setFromCamera(this.pointer, this.camera);
     const hits = this.raycaster.intersectObjects([...this.serverMeshes, ...this.countryPickMeshes], false);
-    return hits[0] || null;
+    if (hits[0]) return hits[0];
+    return this.#countryHitFromGlobeRay();
+  }
+
+  #countryHitFromGlobeRay() {
+    const center = this.#earthCenter();
+    const sphere = new THREE.Sphere(center, this.planetRadius * 1.01);
+    const worldPoint = this.raycaster.ray.intersectSphere(sphere, new THREE.Vector3());
+    if (!worldPoint) return null;
+    const localPoint = this.earthRoot.worldToLocal(worldPoint.clone()).normalize();
+    const [longitude, latitude] = unitVectorToLonLat(localPoint);
+    for (const entry of this.countryEntries.values()) {
+      const feature = entry.features.find(item => featureContainsLonLat(item, longitude, latitude));
+      if (!feature) continue;
+      const pick = entry.pickMeshes.find(item => item.userData.feature === feature) || entry.pickMeshes[0];
+      if (!pick) continue;
+      return { object: pick, point: worldPoint, distance: this.raycaster.ray.origin.distanceTo(worldPoint) };
+    }
+    return null;
   }
 
   #earthCenter() {
@@ -676,7 +730,7 @@ export class GlobeApp {
       else if (id === tween.from) value = 1 - eased;
       for (const surface of entry.surfaces) {
         if (id === tween.to || id === tween.from) {
-          surface.visible = value > 0.001;
+          surface.visible = value > 0.001 || surface.userData.surfaceRole === 'top';
           surface.material.opacity = value;
           setRaisedProgress(surface, value);
         }

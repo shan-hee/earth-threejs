@@ -15,6 +15,22 @@ export function lonLatToUnitVector(longitude, latitude, radius = 1) {
   return new THREE.Vector3(blenderX, blenderZ, -blenderY);
 }
 
+/**
+ * Convert the local glTF Y-up vector back to the GeoJSON longitude/latitude
+ * convention used by the country data. The inverse is kept here beside
+ * lonLatToUnitVector so picking and rendering share the same seam and axes.
+ */
+export function unitVectorToLonLat(vector) {
+  const normalized = vector.clone().normalize();
+  const blenderX = normalized.x;
+  const blenderY = -normalized.z;
+  const blenderZ = normalized.y;
+  const longitude = THREE.MathUtils.radToDeg(Math.atan2(blenderY, blenderX))
+    - GLB_SEAM_OFFSET_DEGREES;
+  const latitude = THREE.MathUtils.radToDeg(Math.asin(THREE.MathUtils.clamp(blenderZ, -1, 1)));
+  return [longitude, latitude];
+}
+
 export function featurePolygons(feature) {
   const geometry = feature?.geometry;
   if (!geometry) return [];
@@ -33,6 +49,38 @@ export function featureCenter(feature) {
   if (!points.length) return new THREE.Vector3(1, 0, 0);
   const sum = points.reduce((acc, [lon, lat]) => acc.add(lonLatToUnitVector(lon, lat)), new THREE.Vector3());
   return sum.normalize();
+}
+
+function pointInRing(longitude, latitude, ring) {
+  if (!ring || ring.length < 3) return false;
+  // Unwrap the ring around the test longitude. This handles countries that
+  // cross the ±180° seam without a special dateline branch.
+  const points = ring.map(([rawLongitude, rawLatitude]) => {
+    let unwrapped = Number(rawLongitude);
+    while (unwrapped - longitude > 180) unwrapped -= 360;
+    while (unwrapped - longitude < -180) unwrapped += 360;
+    return [unwrapped, Number(rawLatitude)];
+  });
+  let inside = false;
+  for (let index = 0, previous = points.length - 1; index < points.length; previous = index++) {
+    const [x1, y1] = points[index];
+    const [x2, y2] = points[previous];
+    const intersects = ((y1 > latitude) !== (y2 > latitude))
+      && longitude < ((x2 - x1) * (latitude - y1)) / ((y2 - y1) || Number.EPSILON) + x1;
+    if (intersects) inside = !inside;
+  }
+  return inside;
+}
+
+/** Return true when a GeoJSON feature contains the supplied geographic point. */
+export function featureContainsLonLat(feature, longitude, latitude) {
+  for (const polygon of featurePolygons(feature)) {
+    const [outer, ...holes] = polygon;
+    if (!pointInRing(longitude, latitude, outer)) continue;
+    if (holes.some(ring => pointInRing(longitude, latitude, ring))) continue;
+    return true;
+  }
+  return false;
 }
 
 export function buildFeatureGeometry(feature, surfaceRadius = 1.006, raisedRadius = 1.034, adaptive = true) {
