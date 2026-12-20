@@ -30,6 +30,10 @@ app.on('view:reset', () => {
   detail.textContent = '点击国家或服务器开始探索';
 });
 
+app.on('rotation:changed', ({ enabled }) => {
+  rotationButton.textContent = enabled ? '暂停自转' : '继续自转';
+});
+
 resetButton.addEventListener('click', () => app.resetView());
 rotationButton.addEventListener('click', () => {
   const enabled = !app.rotationEnabled;

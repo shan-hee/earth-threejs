@@ -36,8 +36,11 @@ export class GlobeApp {
     this.raycaster = new THREE.Raycaster();
     this.rotationEnabled = true;
     this.time = new Date();
+    this.pointerDown = null;
     this._onPointerMove = event => this.#handlePointerMove(event);
     this._onPointerDown = event => this.#handlePointerDown(event);
+    this._onPointerUp = event => this.#handlePointerUp(event);
+    this._onPointerCancel = () => { this.pointerDown = null; };
     this._onResize = () => this.#resize();
   }
 
@@ -72,6 +75,7 @@ export class GlobeApp {
     const duration = options.duration ?? 1500;
     const from = this.selectedGroupId;
     this.selectedGroupId = groupId;
+    this.setRotationEnabled(false);
     this.countryTween = {
       start: performance.now(),
       duration,
@@ -101,6 +105,7 @@ export class GlobeApp {
     const server = this.servers.find(item => item.id === serverId);
     if (!server) return false;
     const localVector = lonLatToUnitVector(server.longitude, server.latitude);
+    this.setRotationEnabled(false);
     this.focusOnLocalVector(localVector, {
       duration: options.duration ?? 1200,
       distance: options.distance ?? 3.8,
@@ -112,15 +117,16 @@ export class GlobeApp {
 
   focusOnLocalVector(localVector, options = {}) {
     const local = localVector.clone().normalize();
+    const center = this.#earthCenter();
+    this.controls.target.copy(center);
     const startPosition = this.camera.position.clone();
-    const startTarget = this.controls.target.clone();
     this.cameraTween = {
       start: performance.now(),
       duration: options.duration ?? 1500,
       distance: options.distance ?? 10,
       local,
       startPosition,
-      startTarget,
+      center,
       source: options.source || 'api'
     };
   }
@@ -128,6 +134,7 @@ export class GlobeApp {
   resetView(options = {}) {
     this.selectedGroupId = null;
     this.countryTween = null;
+    this.setRotationEnabled(true);
     for (const entry of this.countryEntries.values()) {
       for (const surface of entry.surfaces) {
         setRaisedProgress(surface, 0);
@@ -141,9 +148,8 @@ export class GlobeApp {
       distance: null,
       local: null,
       startPosition: this.camera.position.clone(),
-      startTarget: this.controls.target.clone(),
-      endPosition: new THREE.Vector3(0, -28, 4),
-      endTarget: new THREE.Vector3(0, 0, 0),
+      center: this.#earthCenter(),
+      endPosition: this.#earthCenter().add(new THREE.Vector3(0, -28, 4)),
       source: 'reset'
     };
     this.events.emit('view:reset');
@@ -173,6 +179,8 @@ export class GlobeApp {
     window.removeEventListener('resize', this._onResize);
     this.container.removeEventListener('pointermove', this._onPointerMove);
     this.container.removeEventListener('pointerdown', this._onPointerDown);
+    this.container.removeEventListener('pointerup', this._onPointerUp);
+    this.container.removeEventListener('pointercancel', this._onPointerCancel);
     this.events.clear();
     this.renderer?.dispose();
   }
@@ -186,10 +194,16 @@ export class GlobeApp {
     this.container.appendChild(this.renderer.domElement);
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
-    this.controls.dampingFactor = 0.075;
-    this.controls.minDistance = 6.5;
-    this.controls.maxDistance = 60;
+    this.controls.dampingFactor = 0.08;
+    this.controls.rotateSpeed = 0.45;
+    this.controls.zoomSpeed = 0.55;
+    this.controls.minDistance = 8.2;
+    this.controls.maxDistance = 30;
+    this.controls.minPolarAngle = THREE.MathUtils.degToRad(12);
+    this.controls.maxPolarAngle = THREE.MathUtils.degToRad(168);
     this.controls.enablePan = false;
+    this.controls.screenSpacePanning = false;
+    this.controls.target.set(0, 0, 0);
   }
 
   #setupLights() {
@@ -285,16 +299,42 @@ export class GlobeApp {
     window.addEventListener('resize', this._onResize);
     this.container.addEventListener('pointermove', this._onPointerMove);
     this.container.addEventListener('pointerdown', this._onPointerDown);
+    this.container.addEventListener('pointerup', this._onPointerUp);
+    this.container.addEventListener('pointercancel', this._onPointerCancel);
   }
 
   #handlePointerMove(event) {
+    if (this.pointerDown) {
+      const dx = event.clientX - this.pointerDown.x;
+      const dy = event.clientY - this.pointerDown.y;
+      if (dx * dx + dy * dy > 36) this.pointerDown.moved = true;
+      this.container.style.cursor = this.pointerDown.moved ? 'grabbing' : 'grab';
+      return;
+    }
     const hit = this.#raycast(event);
     this.container.style.cursor = hit ? 'pointer' : 'grab';
     this.events.emit('pointer:hover', hit ? hit.object.userData : null);
   }
 
   #handlePointerDown(event) {
-    const hit = this.#raycast(event);
+    this.pointerDown = {
+      x: event.clientX,
+      y: event.clientY,
+      hit: this.#raycast(event),
+      moved: false
+    };
+    this.container.style.cursor = 'grabbing';
+  }
+
+  #handlePointerUp(event) {
+    const pointerDown = this.pointerDown;
+    this.pointerDown = null;
+    if (!pointerDown || pointerDown.moved) return;
+    const dx = event.clientX - pointerDown.x;
+    const dy = event.clientY - pointerDown.y;
+    if (dx * dx + dy * dy > 36) return;
+
+    const hit = pointerDown.hit || this.#raycast(event);
     if (!hit) return;
     const data = this.#findServerData(hit.object) || hit.object.userData || {};
     if (data.server_id) {
@@ -325,22 +365,24 @@ export class GlobeApp {
     return hits[0] || null;
   }
 
+  #earthCenter() {
+    return this.earthRoot?.getWorldPosition(new THREE.Vector3()) || new THREE.Vector3();
+  }
+
   #updateCameraTween(now) {
     if (!this.cameraTween) return;
     const tween = this.cameraTween;
     const progress = Math.min(1, (now - tween.start) / tween.duration);
     const eased = easeInOutCubic(progress);
     let endPosition = tween.endPosition;
-    let endTarget = tween.endTarget;
     if (tween.local) {
-      const center = this.earthRoot.getWorldPosition(new THREE.Vector3());
+      const center = tween.center;
       const worldPoint = this.earthRoot.localToWorld(tween.local.clone());
       const normal = worldPoint.clone().sub(center).normalize();
-      endTarget = center.clone().add(normal.clone().multiplyScalar(this.planetRadius));
       endPosition = center.clone().add(normal.multiplyScalar(this.planetRadius + tween.distance));
     }
     this.camera.position.lerpVectors(tween.startPosition, endPosition, eased);
-    this.controls.target.lerpVectors(tween.startTarget, endTarget, eased);
+    this.controls.target.copy(tween.center);
     if (progress >= 1) {
       this.cameraTween = null;
       this.events.emit('camera:focus-complete', { source: tween.source });
