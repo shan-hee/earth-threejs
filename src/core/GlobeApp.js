@@ -7,6 +7,7 @@ import { easeInOutCubic, easeOutCubic } from './easing.js';
 import { buildFeatureGeometry, featureCenter, lonLatToUnitVector, setRaisedProgress } from './geo.js';
 
 const ASSET_ROOT = '/assets';
+const POLAR_SAFE_TILT = THREE.MathUtils.degToRad(45);
 
 export class GlobeApp {
   constructor(container, options = {}) {
@@ -403,10 +404,17 @@ export class GlobeApp {
 
   #settleControls() {
     if (!this.controls) return;
+    const position = this.camera.position.clone();
+    const quaternion = this.camera.quaternion.clone();
     const damping = this.controls.enableDamping;
     this.controls.enableDamping = false;
     this.controls.update();
     this.controls.enableDamping = damping;
+    // OrbitControls has no public API for clearing sphericalDelta. Consume it
+    // once, then restore the visible pose so the cleanup itself cannot create
+    // a release-time jump.
+    this.camera.position.copy(position);
+    this.camera.quaternion.copy(quaternion);
   }
 
   #pauseControls() {
@@ -432,11 +440,10 @@ export class GlobeApp {
 
   #constrainPolarDirection(direction) {
     const spherical = new THREE.Spherical().setFromVector3(direction);
-    const safeTilt = 0.4;
     spherical.phi = THREE.MathUtils.clamp(
       spherical.phi,
-      Math.PI / 2 - safeTilt,
-      Math.PI / 2 + safeTilt
+      Math.PI / 2 - POLAR_SAFE_TILT,
+      Math.PI / 2 + POLAR_SAFE_TILT
     );
     return new THREE.Vector3().setFromSpherical(spherical).normalize();
   }
@@ -450,12 +457,11 @@ export class GlobeApp {
     const center = this.#earthCenter();
     const offset = this.camera.position.clone().sub(center);
     const spherical = new THREE.Spherical().setFromVector3(offset);
-    // Cobe keeps the vertical tilt in roughly +/-0.4 radians. In OrbitControls
-    // terms that leaves a much wider cap around both poles than the old 18°
-    // limit while still allowing a natural-looking latitude range.
-    const safeTilt = 0.4;
-    const minPolar = Math.PI / 2 - safeTilt;
-    const maxPolar = Math.PI / 2 + safeTilt;
+    // The requested visual limit is approximately 45° latitude. The same
+    // limit is used for country focus directions so a polar country cannot
+    // bypass the elastic camera boundary.
+    const minPolar = Math.PI / 2 - POLAR_SAFE_TILT;
+    const maxPolar = Math.PI / 2 + POLAR_SAFE_TILT;
     const targetPolar = THREE.MathUtils.clamp(spherical.phi, minPolar, maxPolar);
     if (Math.abs(targetPolar - spherical.phi) < 0.0001) return;
 
