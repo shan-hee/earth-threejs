@@ -17,7 +17,9 @@ export class GlobeApp {
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x02050b);
     this.camera = new THREE.PerspectiveCamera(38, 1, 0.01, 300);
-    this.camera.position.set(0, -28, 4);
+    // Start from the northern hemisphere at approximately 30°N instead of
+    // looking up from the southern polar cap. The distance remains 28 units.
+    this.camera.position.set(0, 14, 24.25);
     this.controls = null;
     this.renderer = null;
     this.mixer = null;
@@ -576,8 +578,8 @@ export class GlobeApp {
     const elapsed = Math.min(0.05, Math.max(0.001, (now - rebound.lastTime) / 1000));
     rebound.lastTime = now;
     const displacement = rebound.targetPolar - rebound.polar;
-    const springStrength = 120;
-    const damping = 16;
+    const springStrength = 160;
+    const damping = 18;
     rebound.velocity += (displacement * springStrength - rebound.velocity * damping) * elapsed;
     rebound.polar += rebound.velocity * elapsed;
     rebound.theta += rebound.thetaVelocity * elapsed;
