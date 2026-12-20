@@ -274,5 +274,5 @@ export function setRaisedProgress(mesh, progress) {
     position.array[i] = THREE.MathUtils.lerp(base[i], raised[i], t);
   }
   position.needsUpdate = true;
-  geometry.computeVertexNormals();
+  if (mesh.material?.lights) geometry.computeVertexNormals();
 }

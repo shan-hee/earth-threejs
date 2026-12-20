@@ -54,17 +54,19 @@ export class GlobeApp {
   async load() {
     this.#setupRenderer();
     this.#setupLights();
-    const [groups, geojson, servers, gltf] = await Promise.all([
+    const [groups, geojson, servers, gltf, overlays] = await Promise.all([
       fetch(`${ASSET_ROOT}/country_groups.json`).then(response => response.json()),
       fetch(`${ASSET_ROOT}/countries.geojson`).then(response => response.json()),
       fetch(`${ASSET_ROOT}/servers_demo.json`).then(response => response.json()),
-      this.#loadGlb()
+      this.#loadGlb(),
+      this.#loadCountryOverlays()
     ]);
 
     this.groups = groups;
     this.geojson = geojson;
     this.servers = servers.servers || [];
     this.#mountGlobe(gltf);
+    this.#mountCountryOverlays(overlays);
     this.#buildCountryInteractionLayer();
     this.#indexServers();
     this.#bindEvents();
@@ -248,11 +250,21 @@ export class GlobeApp {
   }
 
   #loadGlb() {
+    const loader = this.#createGltfLoader();
+    return new Promise((resolve, reject) => loader.load(`${ASSET_ROOT}/earth_rotation_clean.glb`, resolve, undefined, reject));
+  }
+
+  #loadCountryOverlays() {
+    const loader = this.#createGltfLoader();
+    return new Promise((resolve, reject) => loader.load(`${ASSET_ROOT}/country_overlays.glb`, resolve, undefined, reject));
+  }
+
+  #createGltfLoader() {
     const loader = new GLTFLoader();
     const draco = new DRACOLoader();
     draco.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.7/');
     loader.setDRACOLoader(draco);
-    return new Promise((resolve, reject) => loader.load(`${ASSET_ROOT}/earth_rotation_interaction_demo.glb`, resolve, undefined, reject));
+    return loader;
   }
 
   #mountGlobe(gltf) {
@@ -272,12 +284,62 @@ export class GlobeApp {
     }
   }
 
+  #mountCountryOverlays(gltf) {
+    this.countryOverlayRoot = gltf.scene;
+    this.earthRoot.add(this.countryOverlayRoot);
+    this.countryOverlayRoot.traverse(object => {
+      if (!object.isMesh) return;
+      const geometry = object.geometry;
+      const position = geometry.getAttribute('position');
+      if (!position) return;
+      const base = Float32Array.from(position.array);
+      const raised = Float32Array.from(position.array);
+      // Blender exports the top shell at radius 1.006 and the side-wall base
+      // at radius 1.0. Only the top-shell vertices move during the raise.
+      for (let index = 0; index < position.count; index += 1) {
+        const offset = index * 3;
+        const radius = Math.hypot(base[offset], base[offset + 1], base[offset + 2]);
+        if (radius > 1.003) {
+          raised[offset] *= 1.044;
+          raised[offset + 1] *= 1.044;
+          raised[offset + 2] *= 1.044;
+        }
+      }
+      geometry.userData.basePositions = base;
+      geometry.userData.raisedPositions = raised;
+      object.material = new THREE.MeshBasicMaterial({
+        color: 0xff8b3d,
+        transparent: true,
+        opacity: 1,
+        depthWrite: false,
+        depthTest: true,
+        side: THREE.DoubleSide
+      });
+      object.renderOrder = 20;
+      object.visible = false;
+    });
+  }
+
   #buildCountryInteractionLayer() {
     const featureGroupMap = new Map();
     for (const [groupId, group] of Object.entries(this.groups.groups || {})) {
       for (const member of group.members || []) featureGroupMap.set(member, { groupId, group });
     }
     const pickMaterial = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide });
+    const boundaryObjects = new Map();
+    this.globe.traverse(object => {
+      if (!object.name.startsWith('CountryBoundary_')) return;
+      const parts = object.name.slice('CountryBoundary_'.length).split('_');
+      const iso = parts.shift() || '';
+      const name = parts.join('_');
+      boundaryObjects.set(`${iso}::${name}`, object);
+    });
+    const overlayObjects = new Map();
+    this.countryOverlayRoot?.traverse(object => {
+      if (!object.isMesh || !object.name.startsWith('CountrySurface_')) return;
+      const data = object.userData || {};
+      overlayObjects.set(`${data.country_iso_a3 || ''}::${data.country_name || ''}`, object);
+    });
     for (const feature of this.geojson.features || []) {
       const properties = feature.properties || {};
       const name = properties.name || 'Unknown';
@@ -296,30 +358,19 @@ export class GlobeApp {
         });
       }
       const entry = this.countryEntries.get(groupInfo.groupId);
-      const geometry = buildFeatureGeometry(feature);
-      const pick = new THREE.Mesh(geometry, pickMaterial);
-      pick.name = `CountryPick_${iso}_${name}`;
-      pick.userData = { countryName: name, countryIsoA3: iso, countryGroupId: groupInfo.groupId, feature };
-      this.earthRoot.add(pick);
+      const userData = { countryName: name, countryIsoA3: iso, countryGroupId: groupInfo.groupId, feature };
+      const key = `${iso}::${name}`;
+      const pick = boundaryObjects.get(key) || new THREE.Mesh(buildFeatureGeometry(feature), pickMaterial);
+      pick.name = pick.name || `CountryPick_${iso}_${name}`;
+      pick.userData = userData;
+      if (!pick.parent) this.earthRoot.add(pick);
       this.countryPickMeshes.push(pick);
 
-      // Keep the interactive fill above the source globe's relief mesh. The
-      // GLB has small terrain displacements, so a near-surface overlay can be
-      // occluded along long triangles and appear as internal seams.
-      const surfaceGeometry = buildFeatureGeometry(feature, 1.02, 1.05, true);
-      const surface = new THREE.Mesh(surfaceGeometry, new THREE.MeshBasicMaterial({
-        color: 0xff8b3d,
-        transparent: true,
-        opacity: 1,
-        depthWrite: false,
-        depthTest: true,
-        side: THREE.DoubleSide
-      }));
-      surface.name = `CountrySurface_${groupInfo.groupId}_${name}`;
-      surface.renderOrder = 20;
+      const surface = overlayObjects.get(key);
+      if (!surface) console.warn('Missing prebuilt country overlay', name, iso);
+      if (!surface) continue;
       surface.visible = false;
-      surface.userData = pick.userData;
-      this.earthRoot.add(surface);
+      surface.userData = userData;
       entry.features.push(feature);
       entry.pickMeshes.push(pick);
       entry.surfaces.push(surface);
