@@ -385,6 +385,7 @@ export class GlobeApp {
   }
 
   #handlePointerDown(event) {
+    if (this.polarRebound) this.#interruptPolarRebound();
     const now = performance.now();
     this.pointerDown = {
       x: event.clientX,
@@ -480,6 +481,24 @@ export class GlobeApp {
     this.controls.update();
   }
 
+  #interruptPolarRebound() {
+    if (!this.controls || !this.polarRebound) return;
+    this.polarRebound = null;
+    const position = this.camera.position.clone();
+    const quaternion = this.camera.quaternion.clone();
+    this.controls.target.copy(this.#earthCenter());
+    this.controls.enabled = true;
+    // Rebuild OrbitControls' internal spherical state from the exact pose at
+    // the interruption point. This returns control to the pointer without a
+    // one-frame snap caused by stale damping deltas.
+    this.controls.enableDamping = false;
+    this.controls.update();
+    this.camera.position.copy(position);
+    this.camera.quaternion.copy(quaternion);
+    this.controls.enableDamping = true;
+    this.controls.update();
+  }
+
   #captureGlobalView() {
     return {
       position: this.camera.position.clone(),
@@ -558,8 +577,8 @@ export class GlobeApp {
     const elapsed = Math.min(0.05, Math.max(0.001, (now - rebound.lastTime) / 1000));
     rebound.lastTime = now;
     const displacement = rebound.targetPolar - rebound.polar;
-    const springStrength = 56;
-    const damping = 11;
+    const springStrength = 84;
+    const damping = 12;
     rebound.velocity += (displacement * springStrength - rebound.velocity * damping) * elapsed;
     rebound.polar += rebound.velocity * elapsed;
     rebound.theta += rebound.thetaVelocity * elapsed;
