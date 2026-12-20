@@ -307,7 +307,7 @@ export function buildFeatureGeometry(feature, surfaceRadius = 1.006, raisedRadiu
         const next = coastline[(index + 1) % coastline.length];
         sourceTriangles.push([pole, coastline[index], next]);
       }
-      for (const triangle of sourceTriangles) addTriangle(...triangle);
+      addConformingTriangles(sourceTriangles);
       continue;
     }
     const componentCenter = flat.reduce(

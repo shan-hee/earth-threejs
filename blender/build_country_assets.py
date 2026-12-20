@@ -293,8 +293,7 @@ def add_feature_mesh(feature, group_id, material):
             # source triangle independently creates T-junctions along shared
             # edges. Those mismatched edges become thin diagonal leaks.
             source_triangles = [tuple(flat[index] for index in triangle) for triangle in tessellated]
-        refined_triangles = source_triangles if is_antarctic_cap else refine_conforming(source_triangles)
-        for refined in refined_triangles:
+        for refined in refine_conforming(source_triangles):
             if is_degenerate_triangle(refined):
                 continue
             top_triangle = tuple(top_index(point) for point in refined)
