@@ -39,11 +39,73 @@ export function buildFeatureGeometry(feature, surfaceRadius = 1.006, raisedRadiu
   const positions = [];
   const raisedPositions = [];
   const indices = [];
-  let vertexOffset = 0;
+
+  // A planar triangulation is useful for finding the inside of a GeoJSON
+  // polygon, but its long diagonals become visibly wrong when their endpoints
+  // are placed directly on a globe. Subdivide those triangles until every
+  // spherical edge is short enough to follow the surface closely.
+  const maxSphericalEdge = THREE.MathUtils.degToRad(6);
+
+  const cleanRing = ring => {
+    if (!ring?.length) return [];
+    const points = ring.map(([longitude, latitude]) => new THREE.Vector2(longitude, latitude));
+    if (points.length > 2 && points[0].equals(points[points.length - 1])) points.pop();
+    return points;
+  };
+
+  const pointKey = point => `${point.x.toFixed(9)},${point.y.toFixed(9)}`;
+  const vertexCache = new Map();
+  const addVertex = point => {
+    const key = pointKey(point);
+    const existing = vertexCache.get(key);
+    if (existing !== undefined) return existing;
+    const base = lonLatToUnitVector(point.x, point.y, surfaceRadius);
+    const raised = lonLatToUnitVector(point.x, point.y, raisedRadius);
+    const index = positions.length / 3;
+    positions.push(base.x, base.y, base.z);
+    raisedPositions.push(raised.x, raised.y, raised.z);
+    vertexCache.set(key, index);
+    return index;
+  };
+
+  const sphericalEdgeLength = (a, b) => {
+    const va = lonLatToUnitVector(a.x, a.y);
+    const vb = lonLatToUnitVector(b.x, b.y);
+    return va.angleTo(vb);
+  };
+
+  const addAdaptiveTriangle = (a, b, c, depth = 0) => {
+    const ab = sphericalEdgeLength(a, b);
+    const bc = sphericalEdgeLength(b, c);
+    const ca = sphericalEdgeLength(c, a);
+    const longest = Math.max(ab, bc, ca);
+
+    // The depth guard keeps pathological source data from generating an
+    // unbounded amount of geometry. Seven subdivisions are enough to
+    // turn a globe-spanning diagonal into small surface patches.
+    if (longest > maxSphericalEdge && depth < 7) {
+      if (ab >= bc && ab >= ca) {
+        const midpoint = new THREE.Vector2((a.x + b.x) / 2, (a.y + b.y) / 2);
+        addAdaptiveTriangle(a, midpoint, c, depth + 1);
+        addAdaptiveTriangle(midpoint, b, c, depth + 1);
+      } else if (bc >= ca) {
+        const midpoint = new THREE.Vector2((b.x + c.x) / 2, (b.y + c.y) / 2);
+        addAdaptiveTriangle(a, b, midpoint, depth + 1);
+        addAdaptiveTriangle(a, midpoint, c, depth + 1);
+      } else {
+        const midpoint = new THREE.Vector2((c.x + a.x) / 2, (c.y + a.y) / 2);
+        addAdaptiveTriangle(a, b, midpoint, depth + 1);
+        addAdaptiveTriangle(midpoint, b, c, depth + 1);
+      }
+      return;
+    }
+
+    indices.push(addVertex(a), addVertex(b), addVertex(c));
+  };
 
   for (const polygon of featurePolygons(feature)) {
-    const contour = (polygon[0] || []).map(([lon, lat]) => new THREE.Vector2(lon, lat));
-    const holes = (polygon.slice(1) || []).map(ring => ring.map(([lon, lat]) => new THREE.Vector2(lon, lat)));
+    const contour = cleanRing(polygon[0]);
+    const holes = (polygon.slice(1) || []).map(cleanRing).filter(ring => ring.length >= 3);
     const flat = [contour, ...holes].flat();
     if (flat.length < 3) continue;
     let triangles;
@@ -53,16 +115,13 @@ export function buildFeatureGeometry(feature, surfaceRadius = 1.006, raisedRadiu
       console.warn('Could not triangulate country polygon', feature?.properties?.name, error);
       continue;
     }
-    for (const point of flat) {
-      const base = lonLatToUnitVector(point.x, point.y, surfaceRadius);
-      const raised = lonLatToUnitVector(point.x, point.y, raisedRadius);
-      positions.push(base.x, base.y, base.z);
-      raisedPositions.push(raised.x, raised.y, raised.z);
-    }
     for (const triangle of triangles) {
-      indices.push(vertexOffset + triangle[0], vertexOffset + triangle[1], vertexOffset + triangle[2]);
+      addAdaptiveTriangle(
+        flat[triangle[0]],
+        flat[triangle[1]],
+        flat[triangle[2]]
+      );
     }
-    vertexOffset += flat.length;
   }
 
   const geometry = new THREE.BufferGeometry();
