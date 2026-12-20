@@ -35,7 +35,7 @@ export function featureCenter(feature) {
   return sum.normalize();
 }
 
-export function buildFeatureGeometry(feature, surfaceRadius = 1.006, raisedRadius = 1.034) {
+export function buildFeatureGeometry(feature, surfaceRadius = 1.006, raisedRadius = 1.034, adaptive = true) {
   const positions = [];
   const raisedPositions = [];
   const indices = [];
@@ -113,6 +113,28 @@ export function buildFeatureGeometry(feature, surfaceRadius = 1.006, raisedRadiu
     return new THREE.Vector2(longitude, latitude);
   };
 
+  const projectRingToTangentPlane = (ring, center) => {
+    // Triangulating raw longitude/latitude coordinates distorts polar and
+    // dateline-spanning countries. Project each component onto a local
+    // gnomonic tangent plane first, then map the resulting triangles back to
+    // the sphere. The projection is valid because each country component is
+    // smaller than a hemisphere.
+    const reference = center.clone().normalize();
+    const helper = Math.abs(reference.y) > 0.9
+      ? new THREE.Vector3(1, 0, 0)
+      : new THREE.Vector3(0, 1, 0);
+    const east = helper.clone().cross(reference).normalize();
+    const north = reference.clone().cross(east).normalize();
+    return ring.map(point => {
+      const direction = lonLatToUnitVector(point.x, point.y).normalize();
+      const denominator = Math.max(0.05, direction.dot(reference));
+      return new THREE.Vector2(
+        direction.dot(east) / denominator,
+        direction.dot(north) / denominator
+      );
+    });
+  };
+
   const addAdaptiveTriangle = (a, b, c, depth = 0) => {
     const ab = sphericalEdgeLength(a, b);
     const bc = sphericalEdgeLength(b, c);
@@ -122,7 +144,7 @@ export function buildFeatureGeometry(feature, surfaceRadius = 1.006, raisedRadiu
     // The depth guard keeps pathological source data from generating an
     // unbounded amount of geometry. Seven subdivisions are enough to
     // turn a globe-spanning diagonal into small surface patches.
-    if (longest > maxSphericalEdge && depth < 7) {
+    if (adaptive && longest > maxSphericalEdge && depth < 7) {
       if (ab >= bc && ab >= ca) {
         const midpoint = sphericalMidpoint(a, b);
         addAdaptiveTriangle(a, midpoint, c, depth + 1);
@@ -147,9 +169,17 @@ export function buildFeatureGeometry(feature, surfaceRadius = 1.006, raisedRadiu
     const holes = (polygon.slice(1) || []).map(cleanRing).filter(ring => ring.length >= 3);
     const flat = [contour, ...holes].flat();
     if (flat.length < 3) continue;
+    const componentCenter = flat.reduce(
+      (sum, point) => sum.add(lonLatToUnitVector(point.x, point.y)),
+      new THREE.Vector3()
+    ).normalize();
+    const projected = [
+      projectRingToTangentPlane(contour, componentCenter),
+      ...holes.map(ring => projectRingToTangentPlane(ring, componentCenter))
+    ];
     let triangles;
     try {
-      triangles = THREE.ShapeUtils.triangulateShape(contour, holes);
+      triangles = THREE.ShapeUtils.triangulateShape(projected[0], projected.slice(1));
     } catch (error) {
       console.warn('Could not triangulate country polygon', feature?.properties?.name, error);
       continue;

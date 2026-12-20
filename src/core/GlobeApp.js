@@ -303,11 +303,14 @@ export class GlobeApp {
       this.earthRoot.add(pick);
       this.countryPickMeshes.push(pick);
 
-      const surfaceGeometry = buildFeatureGeometry(feature);
+      // Keep the interactive fill above the source globe's relief mesh. The
+      // GLB has small terrain displacements, so a near-surface overlay can be
+      // occluded along long triangles and appear as internal seams.
+      const surfaceGeometry = buildFeatureGeometry(feature, 1.08, 1.12, false);
       const surface = new THREE.Mesh(surfaceGeometry, new THREE.MeshBasicMaterial({
         color: 0xff8b3d,
         transparent: true,
-        opacity: 0,
+        opacity: 1,
         depthWrite: false,
         side: THREE.DoubleSide
       }));
@@ -621,7 +624,7 @@ export class GlobeApp {
       for (const surface of entry.surfaces) {
         if (id === tween.to || id === tween.from) {
           surface.visible = value > 0.001;
-          surface.material.opacity = value * 0.24;
+          surface.material.opacity = value * 0.72;
           setRaisedProgress(surface, value);
         }
       }
