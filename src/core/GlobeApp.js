@@ -341,6 +341,41 @@ export class GlobeApp {
       const dx = event.clientX - this.pointerDown.x;
       const dy = event.clientY - this.pointerDown.y;
       if (dx * dx + dy * dy > 36) this.pointerDown.moved = true;
+      const now = performance.now();
+      const elapsed = now - this.pointerDown.lastSampleTime;
+      if (elapsed > 0) {
+        const phi = this.#cameraPolar();
+        const spherical = new THREE.Spherical().setFromVector3(
+          this.camera.position.clone().sub(this.#earthCenter())
+        );
+        const velocity = THREE.MathUtils.clamp(
+          (phi - this.pointerDown.lastPolar) / (elapsed / 1000),
+          -3.5,
+          3.5
+        );
+        const thetaDelta = THREE.MathUtils.euclideanModulo(
+          spherical.theta - this.pointerDown.lastTheta + Math.PI,
+          Math.PI * 2
+        ) - Math.PI;
+        const thetaVelocity = THREE.MathUtils.clamp(
+          thetaDelta / (elapsed / 1000),
+          -3.5,
+          3.5
+        );
+        this.pointerDown.polarVelocity = THREE.MathUtils.lerp(
+          this.pointerDown.polarVelocity,
+          velocity,
+          0.35
+        );
+        this.pointerDown.thetaVelocity = THREE.MathUtils.lerp(
+          this.pointerDown.thetaVelocity,
+          thetaVelocity,
+          0.35
+        );
+        this.pointerDown.lastPolar = phi;
+        this.pointerDown.lastTheta = spherical.theta;
+        this.pointerDown.lastSampleTime = now;
+      }
       this.container.style.cursor = this.pointerDown.moved ? 'grabbing' : 'grab';
       return;
     }
@@ -350,11 +385,19 @@ export class GlobeApp {
   }
 
   #handlePointerDown(event) {
+    const now = performance.now();
     this.pointerDown = {
       x: event.clientX,
       y: event.clientY,
       hit: this.#raycast(event),
-      moved: false
+      moved: false,
+      lastSampleTime: now,
+      lastPolar: this.#cameraPolar(),
+      lastTheta: new THREE.Spherical().setFromVector3(
+        this.camera.position.clone().sub(this.#earthCenter())
+      ).theta,
+      polarVelocity: 0,
+      thetaVelocity: 0
     };
     this.container.style.cursor = 'grabbing';
   }
@@ -400,6 +443,12 @@ export class GlobeApp {
 
   #earthCenter() {
     return this.globeCenter.clone();
+  }
+
+  #cameraPolar() {
+    return new THREE.Spherical().setFromVector3(
+      this.camera.position.clone().sub(this.#earthCenter())
+    ).phi;
   }
 
   #settleControls() {
@@ -465,16 +514,15 @@ export class GlobeApp {
     const targetPolar = THREE.MathUtils.clamp(spherical.phi, minPolar, maxPolar);
     if (Math.abs(targetPolar - spherical.phi) < 0.0001) return;
 
-    const targetOffset = new THREE.Vector3().setFromSpherical(new THREE.Spherical(
-      spherical.radius,
-      targetPolar,
-      spherical.theta
-    ));
     this.polarRebound = {
       start: performance.now(),
-      duration: 460,
-      startPosition: this.camera.position.clone(),
-      endPosition: center.clone().add(targetOffset),
+      lastTime: performance.now(),
+      radius: spherical.radius,
+      theta: spherical.theta,
+      polar: spherical.phi,
+      targetPolar,
+      velocity: this.pointerDown?.polarVelocity || 0,
+      thetaVelocity: this.pointerDown?.thetaVelocity || 0,
       center
     };
     this.controls.enableDamping = false;
@@ -507,13 +555,35 @@ export class GlobeApp {
   #updatePolarRebound(now) {
     if (!this.polarRebound) return;
     const rebound = this.polarRebound;
-    const progress = Math.min(1, (now - rebound.start) / rebound.duration);
-    const eased = easeOutCubic(progress);
-    this.camera.position.lerpVectors(rebound.startPosition, rebound.endPosition, eased);
+    const elapsed = Math.min(0.05, Math.max(0.001, (now - rebound.lastTime) / 1000));
+    rebound.lastTime = now;
+    const displacement = rebound.targetPolar - rebound.polar;
+    const springStrength = 28;
+    const damping = 9;
+    rebound.velocity += (displacement * springStrength - rebound.velocity * damping) * elapsed;
+    rebound.polar += rebound.velocity * elapsed;
+    rebound.theta += rebound.thetaVelocity * elapsed;
+    rebound.thetaVelocity *= Math.exp(-6 * elapsed);
+    const offset = new THREE.Vector3().setFromSpherical(new THREE.Spherical(
+      rebound.radius,
+      rebound.polar,
+      rebound.theta
+    ));
+    this.camera.position.copy(rebound.center).add(offset);
     this.camera.lookAt(rebound.center);
     this.controls.target.copy(rebound.center);
-    if (progress >= 1) {
-      this.camera.position.copy(rebound.endPosition);
+    if (
+      Math.abs(rebound.targetPolar - rebound.polar) < 0.0008
+      && Math.abs(rebound.velocity) < 0.008
+      && Math.abs(rebound.thetaVelocity) < 0.008
+    ) {
+      const endOffset = new THREE.Vector3().setFromSpherical(new THREE.Spherical(
+        rebound.radius,
+        rebound.targetPolar,
+        rebound.theta
+      ));
+      this.camera.position.copy(rebound.center).add(endOffset);
+      this.camera.lookAt(rebound.center);
       this.polarRebound = null;
       this.#resumeControls();
     }
