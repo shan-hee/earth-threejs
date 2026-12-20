@@ -26,12 +26,17 @@ const COUNTRY_PARTICLE_VERTEX = `
   varying float vMix;
   void main() {
     vec3 normal = normalize(position);
-    float pulse = sin(uTime * (1.5 + aSeed * 2.5) + aPhase * 6.28318);
-    vec3 animated = position + normal * (0.006 * pulse + 0.035 * uProgress);
+    float speed = 1.5 + aSeed * 4.0;
+    float pulse = sin(uTime * speed + aPhase * 40.0);
+    float twinkle = 0.55 + 0.45 * sin(uTime * (1.2 + aSeed * 2.5) + aPhase * 80.0);
+    vec3 drift = vec3(cos(aPhase * 6.28318), sin(aPhase * 6.28318), aSeed - 0.5);
+    vec3 animated = position + normal * (0.004 * pulse + 0.028 * uProgress);
+    animated += drift * (0.0025 * twinkle);
     vec4 viewPosition = modelViewMatrix * vec4(animated, 1.0);
     gl_Position = projectionMatrix * viewPosition;
-    gl_PointSize = max(1.0, aSize * (62.0 / max(1.0, -viewPosition.z)));
-    vAlpha = uOpacity * (0.42 + 0.34 * (0.5 + 0.5 * pulse));
+    float pointSize = aSize * (48.0 / max(1.0, -viewPosition.z));
+    gl_PointSize = max(pointSize, 1.0);
+    vAlpha = uOpacity * (0.58 + 0.34 * twinkle) * min(pointSize * pointSize, 1.0);
     vMix = aSeed;
   }
 `;
@@ -536,7 +541,7 @@ export class GlobeApp {
     }
 
     const particleGeometries = entry.sourceGeometries
-      .map(source => sampleParticleGeometry(source, 1500, 1.022));
+      .map(source => sampleParticleGeometry(source, 2400, 1.022));
     const particlePositions = [];
     const particleSizes = [];
     const particlePhases = [];
@@ -570,8 +575,8 @@ export class GlobeApp {
         uTime: { value: 0 },
         uProgress: { value: 0 },
         uOpacity: { value: 0 },
-        uColorA: { value: new THREE.Color(0x28a8c8) },
-        uColorB: { value: new THREE.Color(0xe48b3f) }
+        uColorA: { value: new THREE.Color(0x3dc5e0) },
+        uColorB: { value: new THREE.Color(0xffb25a) }
       }
     });
     const particles = new THREE.Points(particleGeometry, particleMaterial);

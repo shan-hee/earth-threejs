@@ -407,12 +407,20 @@ export function sampleParticleGeometry(sourceGeometry, count = 1800, radius = 1.
     point.copy(a).multiplyScalar(1 - root)
       .addScaledVector(b, root * (1 - v))
       .addScaledVector(c, root * v)
-      .normalize()
-      .multiplyScalar(radius);
+      .normalize();
+    // Break up triangulation-aligned rows while keeping the particle cloud on
+    // the same country surface. The displacement is deliberately sub-pixel
+    // at globe scale, so it softens the sampling pattern without leaking over
+    // the hologram boundary.
+    const tangent = new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5);
+    tangent.addScaledVector(point, -point.dot(tangent)).normalize();
+    point.addScaledVector(tangent, (Math.random() - 0.5) * 0.012).normalize().multiplyScalar(radius);
     positions[i * 3] = point.x;
     positions[i * 3 + 1] = point.y;
     positions[i * 3 + 2] = point.z;
-    sizes[i] = 0.7 + Math.random() * 1.8;
+    // Match the reference effect's fine one-pixel particle scale. The shader
+    // applies perspective sizing, so keeping this range narrow avoids blobs.
+    sizes[i] = 0.55 + Math.random() * 0.7;
     phases[i] = Math.random();
     seeds[i] = Math.random();
   }
