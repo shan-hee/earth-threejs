@@ -385,7 +385,6 @@ export class GlobeApp {
   }
 
   #handlePointerDown(event) {
-    if (this.polarRebound) this.#interruptPolarRebound();
     const now = performance.now();
     this.pointerDown = {
       x: event.clientX,
@@ -406,10 +405,17 @@ export class GlobeApp {
   #handlePointerUp(event) {
     const pointerDown = this.pointerDown;
     this.pointerDown = null;
-    if (!pointerDown || pointerDown.moved) return;
+    if (!pointerDown) return;
+    if (pointerDown.moved) {
+      this.#handleControlsEnd(pointerDown);
+      return;
+    }
     const dx = event.clientX - pointerDown.x;
     const dy = event.clientY - pointerDown.y;
-    if (dx * dx + dy * dy > 36) return;
+    if (dx * dx + dy * dy > 36) {
+      this.#handleControlsEnd(pointerDown);
+      return;
+    }
 
     const hit = pointerDown.hit || this.#raycast(event);
     if (!hit) return;
@@ -422,6 +428,7 @@ export class GlobeApp {
       this.selectCountry(data.countryGroupId, { source: 'pointer' });
       this.events.emit(`country:selected:${data.countryGroupId}`, data);
     }
+    this.#handleControlsEnd(pointerDown);
   }
 
   #findServerData(object) {
@@ -481,24 +488,6 @@ export class GlobeApp {
     this.controls.update();
   }
 
-  #interruptPolarRebound() {
-    if (!this.controls || !this.polarRebound) return;
-    this.polarRebound = null;
-    const position = this.camera.position.clone();
-    const quaternion = this.camera.quaternion.clone();
-    this.controls.target.copy(this.#earthCenter());
-    this.controls.enabled = true;
-    // Rebuild OrbitControls' internal spherical state from the exact pose at
-    // the interruption point. This returns control to the pointer without a
-    // one-frame snap caused by stale damping deltas.
-    this.controls.enableDamping = false;
-    this.controls.update();
-    this.camera.position.copy(position);
-    this.camera.quaternion.copy(quaternion);
-    this.controls.enableDamping = true;
-    this.controls.update();
-  }
-
   #captureGlobalView() {
     return {
       position: this.camera.position.clone(),
@@ -516,8 +505,8 @@ export class GlobeApp {
     return new THREE.Vector3().setFromSpherical(spherical).normalize();
   }
 
-  #handleControlsEnd() {
-    if (!this.controls || this.cameraTween || this.polarRebound) return;
+  #handleControlsEnd(release = this.pointerDown) {
+    if (!this.controls || this.cameraTween || this.pointerDown) return;
     // Consume the final OrbitControls damping delta before measuring the
     // released camera position. This prevents a second, visible nudge during
     // the spring-back animation.
@@ -540,12 +529,14 @@ export class GlobeApp {
       theta: spherical.theta,
       polar: spherical.phi,
       targetPolar,
-      velocity: this.pointerDown?.polarVelocity || 0,
-      thetaVelocity: this.pointerDown?.thetaVelocity || 0,
+      velocity: release?.polarVelocity || 0,
+      thetaVelocity: release?.thetaVelocity || 0,
       center
     };
     this.controls.enableDamping = false;
-    this.controls.enabled = false;
+    // Keep the control listener active while the spring is running. A new
+    // pointer gesture can pause the spring on its first pointerdown event.
+    this.controls.enabled = true;
   }
 
   #updateCameraTween(now) {
@@ -573,6 +564,7 @@ export class GlobeApp {
 
   #updatePolarRebound(now) {
     if (!this.polarRebound) return;
+    if (this.pointerDown) return;
     const rebound = this.polarRebound;
     const elapsed = Math.min(0.05, Math.max(0.001, (now - rebound.lastTime) / 1000));
     rebound.lastTime = now;
@@ -656,7 +648,7 @@ export class GlobeApp {
       this.#updatePolarRebound(now);
       this.#updateCountryTween(now);
       this.#updateSun(new Date());
-      if (!this.cameraTween && !this.polarRebound) this.controls.update();
+      if (!this.cameraTween && (!this.polarRebound || this.pointerDown)) this.controls.update();
       this.renderer.render(this.scene, this.camera);
       requestAnimationFrame(tick);
     };
