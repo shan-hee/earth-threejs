@@ -6,11 +6,14 @@ export function lonLatToUnitVector(longitude, latitude, radius = 1) {
   const lon = THREE.MathUtils.degToRad(longitude) + THREE.MathUtils.degToRad(GLB_SEAM_OFFSET_DEGREES);
   const lat = THREE.MathUtils.degToRad(latitude);
   const cosLat = Math.cos(lat);
-  return new THREE.Vector3(
-    radius * cosLat * Math.cos(lon),
-    radius * cosLat * Math.sin(lon),
-    radius * Math.sin(lat)
-  );
+  // Blender authored the source globe in Z-up coordinates. The GLB exporter
+  // converted its vertex data to glTF / Three.js Y-up coordinates, where
+  // (x, y, z)_blender becomes (x, z, -y)_gltf. Generated GeoJSON surfaces
+  // must use the same conversion as the exported country boundaries.
+  const blenderX = radius * cosLat * Math.cos(lon);
+  const blenderY = radius * cosLat * Math.sin(lon);
+  const blenderZ = radius * Math.sin(lat);
+  return new THREE.Vector3(blenderX, blenderZ, -blenderY);
 }
 
 export function featurePolygons(feature) {
