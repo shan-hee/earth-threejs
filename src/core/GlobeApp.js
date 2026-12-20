@@ -520,7 +520,14 @@ export class GlobeApp {
     const minPolar = Math.PI / 2 - POLAR_SAFE_TILT;
     const maxPolar = Math.PI / 2 + POLAR_SAFE_TILT;
     const targetPolar = THREE.MathUtils.clamp(spherical.phi, minPolar, maxPolar);
-    if (Math.abs(targetPolar - spherical.phi) < 0.0001) return;
+    if (Math.abs(targetPolar - spherical.phi) < 0.0001) {
+      // The user may have dragged back inside the safe band while the spring
+      // was paused. Discard the old target instead of resuming that stale
+      // rebound on release.
+      this.polarRebound = null;
+      this.#resumeControls();
+      return;
+    }
 
     this.polarRebound = {
       start: performance.now(),
@@ -569,8 +576,8 @@ export class GlobeApp {
     const elapsed = Math.min(0.05, Math.max(0.001, (now - rebound.lastTime) / 1000));
     rebound.lastTime = now;
     const displacement = rebound.targetPolar - rebound.polar;
-    const springStrength = 84;
-    const damping = 12;
+    const springStrength = 120;
+    const damping = 16;
     rebound.velocity += (displacement * springStrength - rebound.velocity * damping) * elapsed;
     rebound.polar += rebound.velocity * elapsed;
     rebound.theta += rebound.thetaVelocity * elapsed;
