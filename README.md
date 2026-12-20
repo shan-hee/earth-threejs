@@ -1,19 +1,31 @@
 # Earth Infrastructure Globe
 
-Three.js prototype based on the Sketchfab Earth GLB. The project keeps the globe rendering, country grouping, country raising, camera focus, server markers, and real-time sunlight behind a small public API.
+A Three.js globe prototype based on the Sketchfab Earth GLB. The application combines a day and night globe, geographic country picking, holographic country boundaries, animated country particles, server markers, camera focus, and a small browser API.
 
-## Start
+## Requirements
 
-```powershell
+- Node.js 18 or newer
+- npm
+- Blender 5.2 is optional and only required when rebuilding the generated country assets
+
+## Start the application
+
+```bash
 npm install
 npm run dev
 ```
 
 Open the local Vite URL shown in the terminal.
 
-## Public API
+Create a production build with:
 
-The application instance is available as `window.earthGlobe` during prototyping.
+```bash
+npm run build
+```
+
+## Browser API
+
+The application instance is exposed as `window.earthGlobe` during development.
 
 ```js
 earthGlobe.selectCountry('CHN')
@@ -25,25 +37,65 @@ earthGlobe.on('country:selected', event => {})
 earthGlobe.on('server:focused', event => {})
 ```
 
-The public API is intentionally organized around country groups. A group can contain several geographic feature parts, so islands and separated territories can raise together.
+Country selection uses group IDs from `country_groups.json`. A group can contain multiple GeoJSON features, including islands and separated territory parts.
 
-## Data
+For visual checks and deep links, a country group can also be selected from the URL:
 
-- `public/assets/earth_rotation_interaction_demo.glb` contains the original earth, clouds, animations, calibrated boundary objects, raised China group demo, and server icon meshes.
-- `public/assets/countries.geojson` supplies geographic picking surfaces for every feature.
-- `public/assets/country_groups.json` maps multiple feature names into one interaction group. China currently contains `China` and `Taiwan` as requested for the interaction behavior.
-- `public/assets/servers_demo.json` contains server marker records.
+```text
+http://localhost:5173/?select=CHN
+http://localhost:5173/?select=MNG
+http://localhost:5173/?select=ATA
+```
 
-## Interaction model
+## Project layout
 
-The visible country lines remain display geometry. Invisible country surface meshes generated from GeoJSON handle picking. This separates visual boundaries from interaction geometry and avoids requiring every country to be baked into the large GLB.
+```text
+src/
+  core/                 Globe runtime, geographic geometry, events, easing
+  main.js               Application bootstrap and browser API wiring
+  styles.css            Application layout
+public/assets/
+  earth_rotation_clean.glb
+  earth_rotation_interaction_demo.glb
+  country_overlays.glb
+  countries.geojson
+  country_groups.json
+  servers_demo.json
+blender/
+  build_country_assets.py
+  country_overlays.blend
+```
 
-The camera uses a cubic ease-in-out trajectory and updates `OrbitControls.target` together with the camera position. The country surface animation interpolates each vertex from the globe surface to its raised position.
+## Rendering model
 
-## Next extension points
+The Earth GLB supplies the globe surface, texture, cloud layer, animations, and server objects. GeoJSON supplies country picking geometry and geographic boundaries.
 
-- Replace demo server records with the project API.
-- Add more multi-part country groups to `country_groups.json`.
-- Replace the demo server boxes with a dedicated icon GLB or SVG sprite.
-- Add country detail panels through the event bus.
-- Move the Draco decoder to a local static directory for offline deployments.
+When a country is selected, the visible highlight uses three layers.
+
+- A two-pass holographic boundary line
+- A fine animated particle cloud sampled from the country surface
+- A low-opacity dark projection mask for ordinary countries
+
+Antarctica intentionally skips the filled mask because a polar fill can expose radial depth artifacts at grazing angles. It uses the boundary and particle layers directly.
+
+The country surface mesh remains available for picking, while the visible highlight avoids raising a solid country shell. This keeps dateline and polar triangulation issues out of the main visual path.
+
+## Rebuild Blender assets
+
+Run this command from the repository root with Blender 5.2 available on `PATH`:
+
+```bash
+blender --background --python blender/build_country_assets.py
+```
+
+The script reads the GeoJSON and source Earth asset, then writes the generated GLB and Blender file into the repository asset directories. The generated files are part of the repository because the browser loads them directly.
+
+## Data files
+
+- `countries.geojson` contains the geographic features used for picking, boundaries, and particle sampling.
+- `country_groups.json` maps geographic feature names to application country groups.
+- `servers_demo.json` contains demo server marker records.
+
+## Notes for deployment
+
+The current loader uses the public Draco decoder URL from Google. A production deployment that must work offline should serve a local Draco decoder directory and update the loader path in `src/core/GlobeApp.js`.
