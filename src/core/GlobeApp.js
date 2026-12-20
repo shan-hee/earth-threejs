@@ -203,6 +203,7 @@ export class GlobeApp {
     for (const entry of this.countryEntries.values()) {
       if (!entry.highlight) continue;
       entry.highlight.group.visible = false;
+      entry.highlight.maskMaterials.forEach(material => { material.opacity = 0; });
       entry.highlight.boundaryMaterials.forEach(material => { material.opacity = 0; });
       entry.highlight.particleMaterial.uniforms.uOpacity.value = 0;
       entry.highlight.particleMaterial.uniforms.uProgress.value = 0;
@@ -480,6 +481,27 @@ export class GlobeApp {
     group.visible = false;
     this.earthRoot.add(group);
 
+    const maskMaterials = [];
+    for (let sourceIndex = 0; sourceIndex < entry.sourceGeometries.length; sourceIndex += 1) {
+      const source = entry.sourceGeometries[sourceIndex];
+      // Antarctica is a polar cap whose filled triangulation can sit below
+      // the globe at grazing angles. Its hologram stays outline-plus-particles
+      // only, which avoids bringing polar radial artifacts back into view.
+      if (entry.features[sourceIndex]?.properties?.name === 'Antarctica') continue;
+      const material = new THREE.MeshBasicMaterial({
+        color: 0x03141d,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        depthTest: true,
+        side: THREE.DoubleSide
+      });
+      const mask = new THREE.Mesh(source.clone(), material);
+      mask.renderOrder = 29;
+      group.add(mask);
+      maskMaterials.push(material);
+    }
+
     const boundaryMaterials = [];
     for (const feature of entry.features) {
       const rings = featureBoundaryRings(feature, 1.018);
@@ -555,7 +577,7 @@ export class GlobeApp {
     const particles = new THREE.Points(particleGeometry, particleMaterial);
     particles.renderOrder = 32;
     group.add(particles);
-    entry.highlight = { group, boundaryMaterials, particleMaterial, particles };
+    entry.highlight = { group, maskMaterials, boundaryMaterials, particleMaterial, particles };
     return entry.highlight;
   }
 
@@ -861,6 +883,9 @@ export class GlobeApp {
       else if (id === tween.from) value = 1 - eased;
       if (entry.highlight && (id === tween.to || id === tween.from)) {
         entry.highlight.group.visible = value > 0.001;
+        entry.highlight.maskMaterials.forEach(material => {
+          material.opacity = value * 0.74;
+        });
         entry.highlight.boundaryMaterials.forEach((material, index) => {
           material.opacity = value * (index % 2 === 0 ? 0.42 : 0.78);
         });
