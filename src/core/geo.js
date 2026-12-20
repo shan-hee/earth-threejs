@@ -359,3 +359,67 @@ export function setRaisedProgress(mesh, progress) {
   position.needsUpdate = true;
   if (mesh.material?.lights) geometry.computeVertexNormals();
 }
+
+/** Return the geographic rings used by a country hologram outline. */
+export function featureBoundaryRings(feature, radius = 1.018) {
+  const rings = [];
+  const isAntarctica = feature?.properties?.name === 'Antarctica';
+  for (const polygon of featurePolygons(feature)) {
+    for (const originalRing of polygon) {
+      const ring = [];
+      let previous = null;
+      for (const [longitude, latitude] of originalRing || []) {
+        // Natural Earth closes Antarctica with a long run of coincident south
+        // pole samples. They are a data artifact, rather than a visible line.
+        if (isAntarctica && Math.abs(latitude + 90) < 1e-7) continue;
+        const point = lonLatToUnitVector(longitude, latitude, radius);
+        if (!previous || point.distanceToSquared(previous) > 1e-12) ring.push(point);
+        previous = point;
+      }
+      if (ring.length >= 2) rings.push(ring);
+    }
+  }
+  return rings;
+}
+
+/** Sample a surface mesh into a lightweight point cloud for country content. */
+export function sampleParticleGeometry(sourceGeometry, count = 1800, radius = 1.02) {
+  const position = sourceGeometry?.getAttribute('position');
+  const index = sourceGeometry?.index;
+  if (!position || !index || index.count < 3) return new THREE.BufferGeometry();
+  const positions = new Float32Array(count * 3);
+  const sizes = new Float32Array(count);
+  const phases = new Float32Array(count);
+  const seeds = new Float32Array(count);
+  const triangleCount = Math.floor(index.count / 3);
+  const a = new THREE.Vector3();
+  const b = new THREE.Vector3();
+  const c = new THREE.Vector3();
+  const point = new THREE.Vector3();
+  for (let i = 0; i < count; i += 1) {
+    const triangle = Math.floor(Math.random() * triangleCount) * 3;
+    a.fromBufferAttribute(position, index.getX(triangle));
+    b.fromBufferAttribute(position, index.getX(triangle + 1));
+    c.fromBufferAttribute(position, index.getX(triangle + 2));
+    const u = Math.random();
+    const v = Math.random();
+    const root = Math.sqrt(u);
+    point.copy(a).multiplyScalar(1 - root)
+      .addScaledVector(b, root * (1 - v))
+      .addScaledVector(c, root * v)
+      .normalize()
+      .multiplyScalar(radius);
+    positions[i * 3] = point.x;
+    positions[i * 3 + 1] = point.y;
+    positions[i * 3 + 2] = point.z;
+    sizes[i] = 0.7 + Math.random() * 1.8;
+    phases[i] = Math.random();
+    seeds[i] = Math.random();
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute('aSize', new THREE.Float32BufferAttribute(sizes, 1));
+  geometry.setAttribute('aPhase', new THREE.Float32BufferAttribute(phases, 1));
+  geometry.setAttribute('aSeed', new THREE.Float32BufferAttribute(seeds, 1));
+  return geometry;
+}

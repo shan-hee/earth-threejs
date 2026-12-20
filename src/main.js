@@ -23,7 +23,7 @@ app.on('ready', () => {
 
 app.on('country:selected', ({ groupId, group }) => {
   title.textContent = group.display_name || groupId;
-  detail.textContent = `国家组 ${groupId} · 所有领土片区将一起抬高`;
+  detail.textContent = `国家组 ${groupId} · 边界投影与特色粒子已显示`;
 });
 
 app.on('server:focused', ({ server }) => {

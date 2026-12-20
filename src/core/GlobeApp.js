@@ -6,13 +6,49 @@ import { EventBus } from './EventBus.js';
 import { easeInOutCubic, easeOutCubic } from './easing.js';
 import {
   buildFeatureGeometry,
+  featureBoundaryRings,
   featureCenter,
   lonLatToUnitVector,
-  setRaisedProgress
+  sampleParticleGeometry
 } from './geo.js';
 
 const ASSET_ROOT = '/assets';
 const POLAR_SAFE_TILT = THREE.MathUtils.degToRad(45);
+
+const COUNTRY_PARTICLE_VERTEX = `
+  attribute float aSize;
+  attribute float aPhase;
+  attribute float aSeed;
+  uniform float uTime;
+  uniform float uProgress;
+  uniform float uOpacity;
+  varying float vAlpha;
+  varying float vMix;
+  void main() {
+    vec3 normal = normalize(position);
+    float pulse = sin(uTime * (1.5 + aSeed * 2.5) + aPhase * 6.28318);
+    vec3 animated = position + normal * (0.006 * pulse + 0.035 * uProgress);
+    vec4 viewPosition = modelViewMatrix * vec4(animated, 1.0);
+    gl_Position = projectionMatrix * viewPosition;
+    gl_PointSize = max(1.0, aSize * (62.0 / max(1.0, -viewPosition.z)));
+    vAlpha = uOpacity * (0.42 + 0.34 * (0.5 + 0.5 * pulse));
+    vMix = aSeed;
+  }
+`;
+
+const COUNTRY_PARTICLE_FRAGMENT = `
+  precision mediump float;
+  uniform vec3 uColorA;
+  uniform vec3 uColorB;
+  varying float vAlpha;
+  varying float vMix;
+  void main() {
+    vec2 point = gl_PointCoord - 0.5;
+    float glow = smoothstep(0.5, 0.12, length(point));
+    vec3 color = mix(uColorA, uColorB, vMix);
+    gl_FragColor = vec4(color, glow * vAlpha);
+  }
+`;
 
 export class GlobeApp {
   constructor(container, options = {}) {
@@ -98,6 +134,7 @@ export class GlobeApp {
     }
     this.selectedGroupId = groupId;
     this.setRotationEnabled(false);
+    this.#ensureCountryHighlight(entry);
     this.countryTween = {
       start: performance.now(),
       duration,
@@ -105,9 +142,7 @@ export class GlobeApp {
       to: groupId
     };
     for (const [id, item] of this.countryEntries) {
-      for (const surface of item.surfaces) {
-        surface.visible = id === groupId || id === from || surface.userData.surfaceRole === 'top';
-      }
+      if (item.highlight) item.highlight.group.visible = id === groupId || id === from;
     }
     this.focusOnLocalVector(entry.center, {
       duration: options.cameraDuration ?? 1700,
@@ -166,11 +201,11 @@ export class GlobeApp {
     this.#pauseControls();
     this.setRotationEnabled(true);
     for (const entry of this.countryEntries.values()) {
-      for (const surface of entry.surfaces) {
-        setRaisedProgress(surface, 0);
-        surface.material.opacity = 0;
-        surface.visible = surface.userData.surfaceRole === 'top';
-      }
+      if (!entry.highlight) continue;
+      entry.highlight.group.visible = false;
+      entry.highlight.boundaryMaterials.forEach(material => { material.opacity = 0; });
+      entry.highlight.particleMaterial.uniforms.uOpacity.value = 0;
+      entry.highlight.particleMaterial.uniforms.uProgress.value = 0;
     }
     const center = this.#earthCenter();
     const currentOffset = this.camera.position.clone().sub(center);
@@ -378,6 +413,8 @@ export class GlobeApp {
           features: [],
           pickMeshes: [],
           surfaces: [],
+          sourceGeometries: [],
+          highlight: null,
           center: new THREE.Vector3()
         });
       }
@@ -411,38 +448,19 @@ export class GlobeApp {
       this.earthRoot.add(pick);
       this.countryPickMeshes.push(pick);
 
-      const displayTop = new THREE.Mesh(displayGeometry, new THREE.MeshBasicMaterial({
-        color: 0xff8b3d,
-        transparent: true,
-        opacity: 0,
-        depthWrite: false,
-        depthTest: true,
-        polygonOffset: true,
-        polygonOffsetFactor: -2,
-        polygonOffsetUnits: -2,
-        side: THREE.DoubleSide
-      }));
-      displayTop.name = `CountrySurfaceRuntime_${iso}_${name}`;
-      displayTop.renderOrder = 20;
-      displayTop.userData = { ...userData, surfaceRole: 'top' };
-      this.earthRoot.add(displayTop);
-
-      const surfaces = [
-        displayTop,
-        overlayObjects.get(`${key}::bottom`),
-        overlayObjects.get(`${key}::walls`)
-      ].filter(Boolean);
-      if (!surfaces.length) console.warn('Missing prebuilt country overlay', name, iso);
-      for (const surface of surfaces) {
-        surface.userData = {
-          ...surface.userData,
-          ...userData,
-          surfaceRole: surface.userData.surfaceRole || surface.userData.surface_role || 'top'
-        };
+      // The filled country shell is deliberately excluded from highlighting.
+      // Keeping only the transparent pick proxy removes the triangulation
+      // artifacts from the visual path. The visible selection is built from a
+      // holographic boundary and a point cloud below.
+      const surfaces = [];
+      for (const role of ['bottom', 'walls']) {
+        const exported = overlayObjects.get(`${key}::${role}`);
+        if (exported) exported.visible = false;
       }
       entry.features.push(feature);
       entry.pickMeshes.push(pick);
       entry.surfaces.push(...surfaces);
+      entry.sourceGeometries.push(displayGeometry);
       entry.center.add(featureCenter(feature));
     }
     for (const entry of this.countryEntries.values()) entry.center.normalize();
@@ -453,6 +471,92 @@ export class GlobeApp {
       if (object.name.startsWith('Server_') && object.userData?.server_id) this.serverObjects.set(object.userData.server_id, object);
       if (object.name.includes('_Icon_')) this.serverMeshes.push(object);
     });
+  }
+
+  #ensureCountryHighlight(entry) {
+    if (entry.highlight) return entry.highlight;
+    const group = new THREE.Group();
+    group.name = `CountryHologram_${entry.group.id}`;
+    group.visible = false;
+    this.earthRoot.add(group);
+
+    const boundaryMaterials = [];
+    for (const feature of entry.features) {
+      const rings = featureBoundaryRings(feature, 1.018);
+      for (const points of rings) {
+        const geometry = new THREE.BufferGeometry().setFromPoints(points);
+        const glowMaterial = new THREE.LineBasicMaterial({
+          color: 0x28c8e8,
+          transparent: true,
+          opacity: 0,
+          depthWrite: false,
+          depthTest: true,
+          blending: THREE.AdditiveBlending,
+          side: THREE.DoubleSide
+        });
+        const coreMaterial = new THREE.LineBasicMaterial({
+          color: 0x7defff,
+          transparent: true,
+          opacity: 0,
+          depthWrite: false,
+          depthTest: true,
+          blending: THREE.AdditiveBlending,
+          side: THREE.DoubleSide
+        });
+        const glow = new THREE.LineLoop(geometry, glowMaterial);
+        const core = new THREE.LineLoop(geometry.clone(), coreMaterial);
+        glow.scale.setScalar(1.0015);
+        glow.renderOrder = 30;
+        core.renderOrder = 31;
+        group.add(glow, core);
+        boundaryMaterials.push(glowMaterial, coreMaterial);
+      }
+    }
+
+    const particleGeometries = entry.sourceGeometries
+      .map(source => sampleParticleGeometry(source, 1500, 1.022));
+    const particlePositions = [];
+    const particleSizes = [];
+    const particlePhases = [];
+    const particleSeeds = [];
+    for (const geometry of particleGeometries) {
+      const position = geometry.getAttribute('position');
+      const sizes = geometry.getAttribute('aSize');
+      const phases = geometry.getAttribute('aPhase');
+      const seeds = geometry.getAttribute('aSeed');
+      for (let i = 0; i < position.count; i += 1) {
+        particlePositions.push(position.getX(i), position.getY(i), position.getZ(i));
+        particleSizes.push(sizes.getX(i));
+        particlePhases.push(phases.getX(i));
+        particleSeeds.push(seeds.getX(i));
+      }
+      geometry.dispose();
+    }
+    const particleGeometry = new THREE.BufferGeometry();
+    particleGeometry.setAttribute('position', new THREE.Float32BufferAttribute(particlePositions, 3));
+    particleGeometry.setAttribute('aSize', new THREE.Float32BufferAttribute(particleSizes, 1));
+    particleGeometry.setAttribute('aPhase', new THREE.Float32BufferAttribute(particlePhases, 1));
+    particleGeometry.setAttribute('aSeed', new THREE.Float32BufferAttribute(particleSeeds, 1));
+    const particleMaterial = new THREE.ShaderMaterial({
+      vertexShader: COUNTRY_PARTICLE_VERTEX,
+      fragmentShader: COUNTRY_PARTICLE_FRAGMENT,
+      transparent: true,
+      depthWrite: false,
+      depthTest: true,
+      blending: THREE.AdditiveBlending,
+      uniforms: {
+        uTime: { value: 0 },
+        uProgress: { value: 0 },
+        uOpacity: { value: 0 },
+        uColorA: { value: new THREE.Color(0x28a8c8) },
+        uColorB: { value: new THREE.Color(0xe48b3f) }
+      }
+    });
+    const particles = new THREE.Points(particleGeometry, particleMaterial);
+    particles.renderOrder = 32;
+    group.add(particles);
+    entry.highlight = { group, boundaryMaterials, particleMaterial, particles };
+    return entry.highlight;
   }
 
   #bindEvents() {
@@ -755,12 +859,13 @@ export class GlobeApp {
       let value = 0;
       if (id === tween.to) value = eased;
       else if (id === tween.from) value = 1 - eased;
-      for (const surface of entry.surfaces) {
-        if (id === tween.to || id === tween.from) {
-          surface.visible = value > 0.001 || surface.userData.surfaceRole === 'top';
-          surface.material.opacity = value;
-          setRaisedProgress(surface, value);
-        }
+      if (entry.highlight && (id === tween.to || id === tween.from)) {
+        entry.highlight.group.visible = value > 0.001;
+        entry.highlight.boundaryMaterials.forEach((material, index) => {
+          material.opacity = value * (index % 2 === 0 ? 0.42 : 0.78);
+        });
+        entry.highlight.particleMaterial.uniforms.uOpacity.value = value;
+        entry.highlight.particleMaterial.uniforms.uProgress.value = value;
       }
     }
     if (progress >= 1) this.countryTween = null;
@@ -794,6 +899,9 @@ export class GlobeApp {
       this.#updatePolarRebound(now);
       this.#updateCountryTween(now);
       this.#updateSun(new Date());
+      for (const entry of this.countryEntries.values()) {
+        if (entry.highlight) entry.highlight.particleMaterial.uniforms.uTime.value = now * 0.001;
+      }
       if (!this.cameraTween && (!this.polarRebound || this.pointerDown)) this.controls.update();
       this.renderer.render(this.scene, this.camera);
       requestAnimationFrame(tick);
