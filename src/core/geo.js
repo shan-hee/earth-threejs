@@ -48,12 +48,38 @@ export function buildFeatureGeometry(feature, surfaceRadius = 1.006, raisedRadiu
 
   const cleanRing = ring => {
     if (!ring?.length) return [];
-    const points = ring.map(([longitude, latitude]) => new THREE.Vector2(longitude, latitude));
+    const points = [];
+    let previousLongitude = null;
+    for (const [rawLongitude, latitude] of ring) {
+      let longitude = rawLongitude;
+
+      // GeoJSON encodes the south pole as many points at latitude -90 with
+      // different longitudes. They are the same point on a sphere. Keep the
+      // current unwrapped longitude for the first pole point and collapse the
+      // rest into it so earcut cannot create a fan of degenerate triangles.
+      if (Math.abs(Math.abs(latitude) - 90) < 1e-7 && previousLongitude !== null) {
+        longitude = previousLongitude;
+      } else if (previousLongitude !== null) {
+        while (longitude - previousLongitude > 180) longitude -= 360;
+        while (longitude - previousLongitude < -180) longitude += 360;
+      }
+
+      const point = new THREE.Vector2(longitude, latitude);
+      const previous = points[points.length - 1];
+      if (!previous || !previous.equals(point)) points.push(point);
+      previousLongitude = longitude;
+    }
     if (points.length > 2 && points[0].equals(points[points.length - 1])) points.pop();
     return points;
   };
 
-  const pointKey = point => `${point.x.toFixed(9)},${point.y.toFixed(9)}`;
+  const pointKey = point => {
+    // Use the spherical position as the cache key. This merges equivalent
+    // coordinates at the dateline and at either pole even when their GeoJSON
+    // longitude values differ.
+    const unit = lonLatToUnitVector(point.x, point.y).normalize();
+    return `${unit.x.toFixed(9)},${unit.y.toFixed(9)},${unit.z.toFixed(9)}`;
+  };
   const vertexCache = new Map();
   const addVertex = point => {
     const key = pointKey(point);
@@ -74,6 +100,19 @@ export function buildFeatureGeometry(feature, surfaceRadius = 1.006, raisedRadiu
     return va.angleTo(vb);
   };
 
+  const sphericalMidpoint = (a, b) => {
+    const va = lonLatToUnitVector(a.x, a.y);
+    const vb = lonLatToUnitVector(b.x, b.y);
+    const midpoint = va.add(vb).normalize();
+    let longitude = THREE.MathUtils.radToDeg(Math.atan2(-midpoint.z, midpoint.x))
+      - GLB_SEAM_OFFSET_DEGREES;
+    const latitude = THREE.MathUtils.radToDeg(Math.asin(THREE.MathUtils.clamp(midpoint.y, -1, 1)));
+    const expectedLongitude = (a.x + b.x) / 2;
+    while (longitude - expectedLongitude > 180) longitude -= 360;
+    while (longitude - expectedLongitude < -180) longitude += 360;
+    return new THREE.Vector2(longitude, latitude);
+  };
+
   const addAdaptiveTriangle = (a, b, c, depth = 0) => {
     const ab = sphericalEdgeLength(a, b);
     const bc = sphericalEdgeLength(b, c);
@@ -85,15 +124,15 @@ export function buildFeatureGeometry(feature, surfaceRadius = 1.006, raisedRadiu
     // turn a globe-spanning diagonal into small surface patches.
     if (longest > maxSphericalEdge && depth < 7) {
       if (ab >= bc && ab >= ca) {
-        const midpoint = new THREE.Vector2((a.x + b.x) / 2, (a.y + b.y) / 2);
+        const midpoint = sphericalMidpoint(a, b);
         addAdaptiveTriangle(a, midpoint, c, depth + 1);
         addAdaptiveTriangle(midpoint, b, c, depth + 1);
       } else if (bc >= ca) {
-        const midpoint = new THREE.Vector2((b.x + c.x) / 2, (b.y + c.y) / 2);
+        const midpoint = sphericalMidpoint(b, c);
         addAdaptiveTriangle(a, b, midpoint, depth + 1);
         addAdaptiveTriangle(a, midpoint, c, depth + 1);
       } else {
-        const midpoint = new THREE.Vector2((c.x + a.x) / 2, (c.y + a.y) / 2);
+        const midpoint = sphericalMidpoint(c, a);
         addAdaptiveTriangle(a, b, midpoint, depth + 1);
         addAdaptiveTriangle(midpoint, b, c, depth + 1);
       }
